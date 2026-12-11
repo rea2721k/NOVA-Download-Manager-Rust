@@ -1,0 +1,15 @@
+[package]
+name = "nova-installer"
+version.workspace = true
+edition.workspace = true
+build = "build.rs"
+
+[dependencies]
+nova-core.workspace = true
+zip.workspace = true
+winreg.workspace = true
+windows-sys.workspace = true
+dirs.workspace = true
+
+[build-dependencies]
+winresource.workspace = true

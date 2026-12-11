@@ -1,0 +1,17 @@
+[package]
+name = "nova-core"
+version.workspace = true
+edition.workspace = true
+
+[features]
+default = []
+sqlite = ["dep:rusqlite"]
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+rusqlite = { workspace = true, optional = true }
+uuid.workspace = true
+chrono.workspace = true
+dirs.workspace = true
+url.workspace = true
