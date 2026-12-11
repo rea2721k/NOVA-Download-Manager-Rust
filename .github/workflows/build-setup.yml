@@ -1,0 +1,24 @@
+name: Build NOVA Setup
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main, master ]
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows-setup:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build NOVA Download Manager & Setup
+        shell: cmd
+        run: call installer\Build-Release.cmd
+      - name: Publish to GitHub Releases
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v2.0-latest
+          name: NOVA Download Manager v2.0 (Final Release)
+          files: release/NOVA-Download-Manager-Setup.exe

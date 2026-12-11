@@ -1,0 +1,2440 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod theme;
+mod widgets;
+
+use eframe::egui;
+use egui::{Color32, CornerRadius, Margin, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Vec2};
+use nova_core::{
+    data_dir, format_bytes, format_eta, format_speed, install_dir, AppSettings, CollectedLink,
+    DownloadItem, DownloadStatus, FileCategory, IpcRequest, IpcResponse, PostDownloadAction, SegmentState,
+};
+use std::collections::{HashSet, VecDeque};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::time::{Duration, Instant};
+use widgets::{NavIcon, ToolbarIcon};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NavFilter {
+    All,
+    Active,
+    Completed,
+    Paused,
+    Failed,
+    CatArchives,
+    CatPrograms,
+    CatVideos,
+    CatDocuments,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ActiveModal {
+    None,
+    AddUrl,
+    BatchUrls,
+    LinkCollector,
+    SegmentDetail,
+    Extensions,
+    Settings,
+    RefreshUrl,
+    HashCheck,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SortCol {
+    Default,
+    Name,
+    Size,
+    Status,
+    Speed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SettingsTab {
+    General,
+    ConnectionSpeed,
+    NetworkProxy,
+    BrowserSystem,
+}
+
+enum WorkerCmd {
+    Refresh,
+    Send(IpcRequest),
+    Collect(String),
+}
+
+enum WorkerEvent {
+    Downloads {
+        items: Vec<DownloadItem>,
+        total_speed: f64,
+        connected: bool,
+    },
+    Settings(AppSettings),
+    Collected {
+        links: Vec<CollectedLink>,
+        title: Option<String>,
+    },
+    CollectFailed(String),
+    StatusToast(String, bool),
+    HashComputed { id: String, sha256: String },
+}
+
+struct NovaApp {
+    cmd_tx: Sender<WorkerCmd>,
+    evt_rx: Receiver<WorkerEvent>,
+    items: Vec<DownloadItem>,
+    total_speed: f64,
+    speed_history: VecDeque<f64>,
+    agent_connected: bool,
+    settings: AppSettings,
+
+    filter: NavFilter,
+    search: String,
+    modal: ActiveModal,
+    settings_tab: SettingsTab,
+    selected_id: Option<String>,
+
+    add_url: String,
+    add_name: String,
+    add_dir: String,
+    add_conns: u8,
+    add_auto_start: bool,
+
+    batch_text: String,
+    batch_dir: String,
+    batch_conns: u8,
+    batch_auto_start: bool,
+
+    collector_url: String,
+    collector_filter: String,
+    collector_dir: String,
+    collector_busy: bool,
+    collector_searched: bool,
+    collector_error: Option<String>,
+    collector_title: Option<String>,
+    collector_links: Vec<CollectedLink>,
+
+    sort_col: SortCol,
+    sort_asc: bool,
+
+    refresh_id: String,
+    refresh_url_input: String,
+
+    hash_target_id: String,
+    hash_target_name: String,
+    hash_computed: Option<String>,
+    hash_expected: String,
+    hash_busy: bool,
+
+    last_clip_check: Instant,
+    last_clip_text: String,
+
+    confirm_delete_all: bool,
+    toast: Option<(String, bool, Instant)>,
+    last_poll: Instant,
+}
+
+impl NovaApp {
+    fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        theme::apply_nova_theme(&cc.egui_ctx);
+
+        let (cmd_tx, cmd_rx) = mpsc::channel::<WorkerCmd>();
+        let (evt_tx, evt_rx) = mpsc::channel::<WorkerEvent>();
+        let ctx_clone = cc.egui_ctx.clone();
+
+        std::thread::spawn(move || worker_loop(cmd_rx, evt_tx, ctx_clone));
+
+        let _ = cmd_tx.send(WorkerCmd::Send(IpcRequest::GetSettings));
+        let _ = cmd_tx.send(WorkerCmd::Refresh);
+
+        let default_dir = nova_core::default_download_dir().to_string_lossy().into_owned();
+        Self {
+            cmd_tx,
+            evt_rx,
+            items: Vec::new(),
+            total_speed: 0.0,
+            speed_history: VecDeque::from(vec![0.0; 48]),
+            agent_connected: false,
+            settings: AppSettings::default(),
+            filter: NavFilter::All,
+            search: String::new(),
+            modal: ActiveModal::None,
+            settings_tab: SettingsTab::General,
+            selected_id: None,
+            add_url: String::new(),
+            add_name: String::new(),
+            add_dir: default_dir.clone(),
+            add_conns: 16,
+            add_auto_start: true,
+            batch_text: String::new(),
+            batch_dir: default_dir.clone(),
+            batch_conns: 16,
+            batch_auto_start: true,
+            collector_url: String::new(),
+            collector_filter: String::new(),
+            collector_dir: default_dir,
+            collector_busy: false,
+            collector_searched: false,
+            collector_error: None,
+            collector_title: None,
+            collector_links: Vec::new(),
+            sort_col: SortCol::Default,
+            sort_asc: true,
+            refresh_id: String::new(),
+            refresh_url_input: String::new(),
+            hash_target_id: String::new(),
+            hash_target_name: String::new(),
+            hash_computed: None,
+            hash_expected: String::new(),
+            hash_busy: false,
+            last_clip_check: Instant::now(),
+            last_clip_text: String::new(),
+            confirm_delete_all: false,
+            toast: None,
+            last_poll: Instant::now(),
+        }
+    }
+
+    fn process_events(&mut self) {
+        while let Ok(evt) = self.evt_rx.try_recv() {
+            match evt {
+                WorkerEvent::Downloads {
+                    items,
+                    total_speed,
+                    connected,
+                } => {
+                    self.items = items;
+                    self.total_speed = total_speed;
+                    self.agent_connected = connected;
+                    if self.speed_history.len() >= 48 {
+                        self.speed_history.pop_front();
+                    }
+                    self.speed_history.push_back(total_speed);
+                }
+                WorkerEvent::Settings(s) => {
+                    self.add_dir = s.download_dir.clone();
+                    self.add_conns = s.default_connections;
+                    self.batch_dir = s.download_dir.clone();
+                    self.batch_conns = s.default_connections;
+                    self.collector_dir = s.download_dir.clone();
+                    self.settings = s;
+                }
+                WorkerEvent::Collected { links, title } => {
+                    self.collector_busy = false;
+                    self.collector_searched = true;
+                    self.collector_error = None;
+                    self.collector_links = links;
+                    self.collector_title = title;
+                }
+                WorkerEvent::CollectFailed(err) => {
+                    self.collector_busy = false;
+                    self.collector_searched = true;
+                    self.collector_error = Some(err.clone());
+                    self.toast = Some((err, true, Instant::now()));
+                }
+                WorkerEvent::StatusToast(msg, is_err) => {
+                    self.collector_busy = false;
+                    self.hash_busy = false;
+                    self.toast = Some((msg, is_err, Instant::now()));
+                }
+                WorkerEvent::HashComputed { id, sha256 } => {
+                    if self.hash_target_id == id {
+                        self.hash_computed = Some(sha256);
+                        self.hash_busy = false;
+                    }
+                }
+            }
+        }
+
+        if let Some((_, _, at)) = self.toast {
+            if at.elapsed() > Duration::from_secs(4) {
+                self.toast = None;
+            }
+        }
+    }
+
+    fn handle_shortcuts(&mut self, ctx: &egui::Context) {
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) && self.modal != ActiveModal::None {
+            self.modal = ActiveModal::None;
+            return;
+        }
+
+        if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::N)) {
+            self.modal = ActiveModal::AddUrl;
+            return;
+        }
+        if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::B)) {
+            self.modal = ActiveModal::BatchUrls;
+            return;
+        }
+        if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::L)) {
+            self.modal = ActiveModal::LinkCollector;
+            return;
+        }
+
+        if self.modal == ActiveModal::None && !ctx.wants_keyboard_input() {
+            if ctx.input(|i| i.key_pressed(egui::Key::Delete)) {
+                if let Some(sel) = self.selected_item().cloned() {
+                    let _ = self.cmd_tx.send(WorkerCmd::Send(IpcRequest::Remove {
+                        id: sel.id,
+                        delete_file: false,
+                    }));
+                    self.selected_id = None;
+                }
+            } else if ctx.input(|i| i.key_pressed(egui::Key::Space)) {
+                if let Some(sel) = self.selected_item().cloned() {
+                    if matches!(
+                        sel.status,
+                        DownloadStatus::Paused | DownloadStatus::Failed | DownloadStatus::Cancelled
+                    ) {
+                        let _ = self
+                            .cmd_tx
+                            .send(WorkerCmd::Send(IpcRequest::Resume { id: sel.id }));
+                    } else if sel.status != DownloadStatus::Completed {
+                        let _ = self
+                            .cmd_tx
+                            .send(WorkerCmd::Send(IpcRequest::Pause { id: sel.id }));
+                    }
+                }
+            }
+        }
+    }
+
+    fn poll_clipboard(&mut self) {
+        if !self.settings.clipboard_monitor || self.last_clip_check.elapsed() < Duration::from_millis(1200) {
+            return;
+        }
+        self.last_clip_check = Instant::now();
+        let Ok(mut cb) = arboard::Clipboard::new() else {
+            return;
+        };
+        let Ok(text) = cb.get_text() else {
+            return;
+        };
+        let trimmed = text.trim();
+        if trimmed == self.last_clip_text || trimmed.len() > 1024 || trimmed.contains('\n') {
+            return;
+        }
+        self.last_clip_text = trimmed.to_string();
+        if !trimmed.starts_with("http://") && !trimmed.starts_with("https://") {
+            return;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        let looks_downloadable = [
+            ".zip", ".rar", ".7z", ".iso", ".exe", ".msi", ".mp4", ".mkv", ".pdf",
+            "fuckingfast.co", "pixeldrain.com", "gofile.io", "mediafire.com", "buzzheavier.com",
+        ]
+        .iter()
+        .any(|k| lower.contains(k));
+        if looks_downloadable && self.modal == ActiveModal::None {
+            self.add_url = trimmed.to_string();
+            self.add_name.clear();
+            self.modal = ActiveModal::AddUrl;
+            self.toast = Some(("Panodan indirme bağlantısı algılandı.".into(), false, Instant::now()));
+        }
+    }
+
+    fn handle_dropped_files(&mut self, ctx: &egui::Context) {
+        let dropped = ctx.input(|i| i.raw.dropped_files.clone());
+        if dropped.is_empty() {
+            return;
+        }
+        let mut collected_text = String::new();
+        for file in dropped {
+            if let Some(bytes) = file.bytes {
+                collected_text.push_str(&String::from_utf8_lossy(&bytes));
+                collected_text.push('\n');
+            } else if let Some(path) = file.path {
+                if let Ok(content) = std::fs::read_to_string(&path) {
+                    collected_text.push_str(&content);
+                    collected_text.push('\n');
+                }
+            }
+        }
+        let urls = extract_http_urls(&collected_text);
+        if !urls.is_empty() {
+            self.batch_text = urls.join("\n");
+            self.modal = ActiveModal::BatchUrls;
+            self.toast = Some((
+                format!("Bırakılan dosyadan {} URL algılandı.", urls.len()),
+                false,
+                Instant::now(),
+            ));
+        }
+    }
+
+    fn start_collector_search(&mut self) {
+        let u = self.collector_url.trim().to_string();
+        if u.is_empty() || self.collector_busy {
+            return;
+        }
+        self.collector_busy = true;
+        self.collector_searched = false;
+        self.collector_error = None;
+        self.collector_title = None;
+        self.collector_links.clear();
+        let _ = self.cmd_tx.send(WorkerCmd::Collect(u));
+    }
+
+    fn filtered_items(&self) -> Vec<&DownloadItem> {
+        let q = self.search.trim().to_ascii_lowercase();
+        self.items
+            .iter()
+            .filter(|item| {
+                let matches_nav = match self.filter {
+                    NavFilter::All => true,
+                    NavFilter::Active => {
+                        item.status.is_active() || item.status == DownloadStatus::Queued
+                    }
+                    NavFilter::Completed => item.status == DownloadStatus::Completed,
+                    NavFilter::Paused => item.status == DownloadStatus::Paused,
+                    NavFilter::Failed => {
+                        matches!(item.status, DownloadStatus::Failed | DownloadStatus::Cancelled)
+                    }
+                    NavFilter::CatArchives => item.category() == FileCategory::Archives,
+                    NavFilter::CatPrograms => item.category() == FileCategory::Programs,
+                    NavFilter::CatVideos => item.category() == FileCategory::Videos,
+                    NavFilter::CatDocuments => item.category() == FileCategory::Documents,
+                };
+                if !matches_nav {
+                    return false;
+                }
+                if q.is_empty() {
+                    return true;
+                }
+                item.file_name.to_ascii_lowercase().contains(&q)
+                    || item.source_host.to_ascii_lowercase().contains(&q)
+                    || item.url.to_ascii_lowercase().contains(&q)
+            })
+            .collect()
+    }
+
+    fn selected_item(&self) -> Option<&DownloadItem> {
+        let id = self.selected_id.as_deref()?;
+        self.items.iter().find(|i| i.id == id)
+    }
+}
+
+impl eframe::App for NovaApp {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.process_events();
+        self.handle_shortcuts(ctx);
+        self.handle_dropped_files(ctx);
+        self.poll_clipboard();
+
+        if self.last_poll.elapsed() >= Duration::from_millis(350) {
+            self.last_poll = Instant::now();
+            let _ = self.cmd_tx.send(WorkerCmd::Refresh);
+        }
+        ctx.request_repaint_after(Duration::from_millis(350));
+
+        // 1. Modern IDM Ribbon Toolbar
+        egui::TopBottomPanel::top("nova_ribbon")
+            .frame(
+                egui::Frame::new()
+                    .fill(theme::BG_SIDEBAR)
+                    .stroke(Stroke::new(1.0f32, theme::BORDER))
+                    .inner_margin(Margin::symmetric(14, 9)),
+            )
+            .show(ctx, |ui| {
+                let sel = self.selected_item().cloned();
+                let can_resume = sel.as_ref().is_some_and(|i| {
+                    matches!(
+                        i.status,
+                        DownloadStatus::Paused | DownloadStatus::Failed | DownloadStatus::Cancelled
+                    )
+                });
+                let can_pause = sel.as_ref().is_some_and(|i| {
+                    matches!(
+                        i.status,
+                        DownloadStatus::Downloading | DownloadStatus::Probing | DownloadStatus::Queued
+                    )
+                });
+                let has_sel = sel.is_some();
+
+                ui.horizontal(|ui| {
+                    widgets::draw_nova_logo(ui, 40.0);
+                    ui.add_space(5.0);
+                    ui.vertical(|ui| {
+                        ui.label(RichText::new("NOVA").size(16.5).strong().color(theme::TEXT_PRIMARY));
+                        ui.label(
+                            RichText::new(format!("{}x Engine", self.settings.default_connections))
+                                .size(10.5)
+                                .color(theme::ACCENT_CYAN),
+                        );
+                    });
+                    ui.add_space(10.0);
+                    toolbar_divider(ui);
+
+                    if widgets::toolbar_button(ui, ToolbarIcon::AddUrl, "URL Ekle", theme::ACCENT_CYAN, true, true)
+                        .on_hover_text("Yeni indirme bağlantısı ekle (Ctrl+N)")
+                        .clicked()
+                    {
+                        self.modal = ActiveModal::AddUrl;
+                    }
+                    if widgets::toolbar_button(ui, ToolbarIcon::Resume, "Devam Et", theme::SUCCESS, can_resume, false)
+                        .on_hover_text("Seçili indirmeyi başlat veya devam ettir (Boşluk)")
+                        .clicked()
+                    {
+                        if let Some(item) = &sel {
+                            let _ = self.cmd_tx.send(WorkerCmd::Send(IpcRequest::Resume { id: item.id.clone() }));
+                        }
+                    }
+                    if widgets::toolbar_button(ui, ToolbarIcon::Pause, "Duraklat", theme::WARNING, can_pause, false)
+                        .on_hover_text("Seçili indirmeyi duraklat (Boşluk)")
+                        .clicked()
+                    {
+                        if let Some(item) = &sel {
+                            let _ = self.cmd_tx.send(WorkerCmd::Send(IpcRequest::Pause { id: item.id.clone() }));
+                        }
+                    }
+                    if widgets::toolbar_button(ui, ToolbarIcon::Stop, "İptal Et", theme::DANGER, can_pause, false)
+                        .on_hover_text("Seçili indirmeyi iptal et")
+                        .clicked()
+                    {
+                        if let Some(item) = &sel {
+                            let _ = self.cmd_tx.send(WorkerCmd::Send(IpcRequest::Cancel { id: item.id.clone() }));
+                        }
+                    }
+                    if widgets::toolbar_button(ui, ToolbarIcon::Delete, "Sil", theme::DANGER, has_sel, false)
+                        .on_hover_text("Seçili kaydı listeden kaldır (Delete)")
+                        .clicked()
+                    {
+                        if let Some(item) = &sel {
+                            let _ = self.cmd_tx.send(WorkerCmd::Send(IpcRequest::Remove {
+                                id: item.id.clone(),
+                                delete_file: false,
+                            }));
+                            self.selected_id = None;
+                        }
+                    }
+
+                    toolbar_divider(ui);
+
+                    if widgets::toolbar_button(ui, ToolbarIcon::ResumeAll, "Tümü Başlat", theme::SUCCESS, !self.items.is_empty(), false)
+                        .on_hover_text("Duraklatılan tüm indirmeleri başlat")
+                        .clicked()
+                    {
+                        let _ = self.cmd_tx.send(WorkerCmd::Send(IpcRequest::ResumeAll));
+                    }
+                    if widgets::toolbar_button(ui, ToolbarIcon::PauseAll, "Tümü Dur", theme::WARNING, !self.items.is_empty(), false)
+                        .on_hover_text("Aktif tüm indirmeleri duraklat")
+                        .clicked()
+                    {
+                        let _ = self.cmd_tx.send(WorkerCmd::Send(IpcRequest::PauseAll));
+                    }
+                    if widgets::toolbar_button(ui, ToolbarIcon::ClearDone, "Temizle", theme::TEXT_SECONDARY, !self.items.is_empty(), false)
+                        .on_hover_text("Tamamlanan ve iptal edilen kayıtları temizle")
+                        .clicked()
+                    {
+                        let _ = self.cmd_tx.send(WorkerCmd::Send(IpcRequest::ClearCompleted));
+                    }
+
+                    toolbar_divider(ui);
+
+                    if widgets::toolbar_button(ui, ToolbarIcon::Batch, "Toplu URL", theme::ACCENT_GLOW, true, false)
+                        .on_hover_text("Birden fazla bağlantıyı sıraya ekle (Ctrl+B)")
+                        .clicked()
+                    {
+                        self.modal = ActiveModal::BatchUrls;
+                    }
+                    if widgets::toolbar_button(ui, ToolbarIcon::Collector, "Collector", theme::PURPLE, true, false)
+                        .on_hover_text("Sayfa ve PrivateBin linklerini çöz (Ctrl+L)")
+                        .clicked()
+                    {
+                        self.modal = ActiveModal::LinkCollector;
+                    }
+                    if widgets::toolbar_button(ui, ToolbarIcon::Extension, "Eklentiler", theme::ACCENT_CYAN, true, false)
+                        .on_hover_text("Chrome, Edge, Brave ve Firefox eklentisi")
+                        .clicked()
+                    {
+                        self.modal = ActiveModal::Extensions;
+                    }
+                    if widgets::toolbar_button(ui, ToolbarIcon::Settings, "Ayarlar", theme::TEXT_SECONDARY, true, false)
+                        .on_hover_text("Klasör, hız limiti, proxy ve sistem ayarları")
+                        .clicked()
+                    {
+                        let _ = self.cmd_tx.send(WorkerCmd::Send(IpcRequest::GetSettings));
+                        self.modal = ActiveModal::Settings;
+                    }
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.search)
+                                .hint_text("Dosya veya site ara...")
+                                .desired_width(195.0)
+                                .margin(Margin::symmetric(12, 8)),
+                        );
+                    });
+                });
+            });
+
+        // 2. Bottom Status Bar + Selected Item 16-Segment Strip
+        egui::TopBottomPanel::bottom("nova_statusbar")
+            .frame(
+                egui::Frame::new()
+                    .fill(theme::BG_SIDEBAR)
+                    .stroke(Stroke::new(1.0f32, theme::BORDER))
+                    .inner_margin(Margin::symmetric(14, 8)),
+            )
+            .show(ctx, |ui| {
+                if let Some(sel) = self.selected_item().cloned() {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(format!("Seçili: {}", sel.file_name))
+                                .size(12.0)
+                                .strong()
+                                .color(theme::TEXT_PRIMARY),
+                        );
+                        ui.label(
+                            RichText::new(format!("• {} parça", sel.segments.len().max(1)))
+                                .size(11.5)
+                                .color(theme::ACCENT_CYAN),
+                        );
+                        if let Some(err) = &sel.error_message {
+                            ui.label(
+                                RichText::new(format!("• Hata: {}", truncate_str(err, 52)))
+                                    .size(11.0)
+                                    .color(theme::DANGER),
+                            );
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.small_button("16-Parça Detayı").clicked() {
+                                self.modal = ActiveModal::SegmentDetail;
+                            }
+                            if ui.small_button("Klasörü Aç").clicked() {
+                                let _ = open::that(&sel.destination_dir);
+                            }
+                        });
+                    });
+                    if !sel.segments.is_empty() {
+                        ui.add_space(4.0);
+                        widgets::draw_mini_segments(ui, &sel.segments);
+                    }
+                    ui.add_space(6.0);
+                }
+
+                let active_count = self.items.iter().filter(|i| i.status.is_active()).count();
+                let done_count = self.items.iter().filter(|i| i.status == DownloadStatus::Completed).count();
+                let total_bytes: u64 = self.items.iter().map(|i| i.downloaded_bytes).sum();
+
+                ui.horizontal(|ui| {
+                    let (dot_r, _) = ui.allocate_exact_size(Vec2::splat(8.0), Sense::hover());
+                    let dot_col = if self.agent_connected { theme::SUCCESS } else { theme::DANGER };
+                    ui.painter().circle_filled(dot_r.center(), 4.0, dot_col);
+                    ui.label(
+                        RichText::new(if self.agent_connected { "Ajan Bağlı" } else { "Ajan Bağlanıyor..." })
+                            .size(11.5)
+                            .color(theme::TEXT_SECONDARY),
+                    );
+                    ui.label(RichText::new("|").color(theme::BORDER));
+                    ui.label(RichText::new(format!("Aktif: {active_count}")).size(11.5).color(theme::TEXT_PRIMARY));
+                    ui.label(RichText::new("|").color(theme::BORDER));
+                    ui.label(RichText::new(format!("Tamamlanan: {done_count}")).size(11.5).color(theme::SUCCESS));
+                    ui.label(RichText::new("|").color(theme::BORDER));
+                    ui.label(
+                        RichText::new(format!("Anlık Hız: {}", format_speed(self.total_speed)))
+                            .size(11.5)
+                            .strong()
+                            .color(theme::ACCENT_CYAN),
+                    );
+                    ui.label(RichText::new("|").color(theme::BORDER));
+                    ui.label(
+                        RichText::new(format!("Toplam: {}", format_bytes(total_bytes)))
+                            .size(11.5)
+                            .color(theme::TEXT_SECONDARY),
+                    );
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.scope(|ui| {
+                            ui.set_width(140.0);
+                            let samples: Vec<f64> = self.speed_history.iter().copied().collect();
+                            widgets::draw_sparkline(ui, &samples, 20.0);
+                        });
+                    });
+                });
+            });
+
+        // 3. Left Category Tree
+        egui::SidePanel::left("nova_categories")
+            .resizable(false)
+            .exact_width(220.0)
+            .frame(
+                egui::Frame::new()
+                    .fill(theme::BG_SIDEBAR)
+                    .stroke(Stroke::new(1.0f32, theme::BORDER))
+                    .inner_margin(Margin::same(12)),
+            )
+            .show(ctx, |ui| {
+                let count_all = self.items.len();
+                let count_active = self.items.iter().filter(|i| i.status.is_active() || i.status == DownloadStatus::Queued).count();
+                let count_done = self.items.iter().filter(|i| i.status == DownloadStatus::Completed).count();
+                let count_paused = self.items.iter().filter(|i| i.status == DownloadStatus::Paused).count();
+                let count_failed = self.items.iter().filter(|i| matches!(i.status, DownloadStatus::Failed | DownloadStatus::Cancelled)).count();
+
+                sidebar_section_label(ui, "KATEGORİLER");
+                nav_item(ui, &mut self.filter, NavFilter::All, NavIcon::All, "Tüm İndirmeler", Some(count_all));
+                nav_item(ui, &mut self.filter, NavFilter::CatArchives, NavIcon::Archive, "Sıkıştırılmış", None);
+                nav_item(ui, &mut self.filter, NavFilter::CatDocuments, NavIcon::Document, "Belgeler", None);
+                nav_item(ui, &mut self.filter, NavFilter::CatPrograms, NavIcon::Program, "Programlar", None);
+                nav_item(ui, &mut self.filter, NavFilter::CatVideos, NavIcon::Video, "Videolar", None);
+
+                ui.add_space(14.0);
+                sidebar_section_label(ui, "DURUM");
+                nav_item(ui, &mut self.filter, NavFilter::Active, NavIcon::Active, "Tamamlanmamış", Some(count_active));
+                nav_item(ui, &mut self.filter, NavFilter::Completed, NavIcon::Completed, "Tamamlanan", Some(count_done));
+                nav_item(ui, &mut self.filter, NavFilter::Paused, NavIcon::Paused, "Duraklatılan", Some(count_paused));
+                nav_item(ui, &mut self.filter, NavFilter::Failed, NavIcon::Failed, "Hatalı / İptal", Some(count_failed));
+            });
+
+        // 4. Main IDM Table + Live Telemetry Strip
+        egui::CentralPanel::default()
+            .frame(
+                egui::Frame::new()
+                    .fill(theme::BG_CANVAS)
+                    .inner_margin(Margin::same(12)),
+            )
+            .show(ctx, |ui| {
+                if let Some((msg, is_err, _)) = &self.toast {
+                    let col = if *is_err { theme::DANGER } else { theme::SUCCESS };
+                    egui::Frame::new()
+                        .fill(Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 28))
+                        .stroke(Stroke::new(1.0f32, col))
+                        .corner_radius(CornerRadius::same(7))
+                        .inner_margin(Margin::symmetric(12, 7))
+                        .show(ui, |ui| {
+                            ui.label(RichText::new(msg).color(col).strong().size(12.0));
+                        });
+                    ui.add_space(8.0);
+                }
+
+                self.render_telemetry_strip(ui);
+                ui.add_space(8.0);
+
+                let filtered: Vec<DownloadItem> = self.filtered_items().into_iter().cloned().collect();
+                if !self.items.is_empty() {
+                    self.render_list_action_bar(ui, filtered.len());
+                    ui.add_space(6.0);
+                }
+                self.render_idm_table(ui, &filtered);
+            });
+
+        self.render_modals(ctx);
+    }
+}
+
+impl NovaApp {
+    fn render_list_action_bar(&mut self, ui: &mut egui::Ui, visible_count: usize) {
+        let filter_title = match self.filter {
+            NavFilter::All => "Tüm İndirmeler",
+            NavFilter::Active => "Tamamlanmamış İndirmeler",
+            NavFilter::Completed => "Tamamlanan İndirmeler",
+            NavFilter::Paused => "Duraklatılan İndirmeler",
+            NavFilter::Failed => "Hatalı / İptal Edilenler",
+            NavFilter::CatArchives => "Sıkıştırılmış Dosyalar",
+            NavFilter::CatPrograms => "Programlar",
+            NavFilter::CatVideos => "Videolar",
+            NavFilter::CatDocuments => "Belgeler",
+        };
+
+        egui::Frame::new()
+            .fill(theme::BG_SIDEBAR)
+            .stroke(Stroke::new(1.0f32, theme::BORDER_SUBTLE))
+            .corner_radius(CornerRadius::same(7))
+            .inner_margin(Margin::symmetric(12, 6))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(format!("{filter_title} ({visible_count})"))
+                            .size(12.5)
+                            .strong()
+                            .color(theme::TEXT_PRIMARY),
+                    );
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if self.confirm_delete_all {
+                            if ui.small_button("Vazgeç").clicked() {
+                                self.confirm_delete_all = false;
+                            }
+                            if widgets::danger_button(ui, "Evet, Tümünü Sil").clicked() {
+                                let _ = self.cmd_tx.send(WorkerCmd::Send(IpcRequest::RemoveAll {
+                                    delete_file: false,
+                                }));
+                                self.selected_id = None;
+                                self.confirm_delete_all = false;
+                            }
+                        } else {
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new("Tümünü Sil")
+                                            .size(11.5)
+                                            .color(theme::DANGER),
+                                    )
+                                    .fill(Color32::from_rgba_unmultiplied(239, 68, 68, 22))
+                                    .stroke(Stroke::new(1.0f32, Color32::from_rgba_unmultiplied(239, 68, 68, 120)))
+                                    .corner_radius(CornerRadius::same(6)),
+                                )
+                                .on_hover_text("Listedeki tüm indirme kayıtlarını temizle")
+                                .clicked()
+                            {
+                                self.confirm_delete_all = true;
+                            }
+                        }
+
+                        if ui
+                            .small_button("Tamamlananları Temizle")
+                            .on_hover_text("Biten ve iptal edilen kayıtları kaldır")
+                            .clicked()
+                        {
+                            let _ = self.cmd_tx.send(WorkerCmd::Send(IpcRequest::ClearCompleted));
+                        }
+                        if ui
+                            .small_button("Tümünü Duraklat")
+                            .on_hover_text("Aktif ve sıradaki tüm indirmeleri duraklat")
+                            .clicked()
+                        {
+                            let _ = self.cmd_tx.send(WorkerCmd::Send(IpcRequest::PauseAll));
+                        }
+                        if ui
+                            .small_button("Tümünü Başlat")
+                            .on_hover_text("Duraklatılan tüm indirmeleri başlat")
+                            .clicked()
+                        {
+                            let _ = self.cmd_tx.send(WorkerCmd::Send(IpcRequest::ResumeAll));
+                        }
+                    });
+                });
+            });
+    }
+
+    fn render_telemetry_strip(&mut self, ui: &mut egui::Ui) {
+        let active_count = self.items.iter().filter(|i| i.status.is_active()).count();
+        let queued_count = self.items.iter().filter(|i| i.status == DownloadStatus::Queued).count();
+        let done_count = self.items.iter().filter(|i| i.status == DownloadStatus::Completed).count();
+        let limit_label = if self.settings.speed_limit_kbps == 0 {
+            "Limitsiz".to_string()
+        } else {
+            format!("{} KB/s", self.settings.speed_limit_kbps)
+        };
+
+        ui.columns(4, |cols| {
+            telemetry_pill(
+                &mut cols[0],
+                "ANLIK HIZ",
+                &format_speed(self.total_speed),
+                &format!("{}x çoklu parça motor", self.settings.default_connections),
+                theme::ACCENT_CYAN,
+            );
+            telemetry_pill(
+                &mut cols[1],
+                "AKTİF / SIRADA",
+                &format!("{active_count} / {queued_count}"),
+                &format!("Eşzamanlı limit: {}", self.settings.max_concurrent_downloads),
+                theme::ACCENT_GLOW,
+            );
+            telemetry_pill(
+                &mut cols[2],
+                "TAMAMLANAN",
+                &done_count.to_string(),
+                "İndirilenler klasörüne hazır",
+                theme::SUCCESS,
+            );
+            telemetry_pill(
+                &mut cols[3],
+                "HIZ LİMİTİ & YENİDEN",
+                &limit_label,
+                &format!("Otomatik tekrar: {}x", self.settings.max_retries),
+                theme::PURPLE,
+            );
+        });
+    }
+
+    fn render_idm_table(&mut self, ui: &mut egui::Ui, rows_in: &[DownloadItem]) {
+        let mut sorted_rows: Vec<DownloadItem> = rows_in.to_vec();
+        match self.sort_col {
+            SortCol::Default => {}
+            SortCol::Name => sorted_rows.sort_by(|a, b| {
+                let ord = a.file_name.to_lowercase().cmp(&b.file_name.to_lowercase());
+                if self.sort_asc { ord } else { ord.reverse() }
+            }),
+            SortCol::Size => sorted_rows.sort_by(|a, b| {
+                let ord = a.total_bytes.unwrap_or(0).cmp(&b.total_bytes.unwrap_or(0));
+                if self.sort_asc { ord } else { ord.reverse() }
+            }),
+            SortCol::Status => sorted_rows.sort_by(|a, b| {
+                let ord = a.status.label_tr().cmp(b.status.label_tr());
+                if self.sort_asc { ord } else { ord.reverse() }
+            }),
+            SortCol::Speed => sorted_rows.sort_by(|a, b| {
+                let ord = a.speed_bps.partial_cmp(&b.speed_bps).unwrap_or(std::cmp::Ordering::Equal);
+                if self.sort_asc { ord } else { ord.reverse() }
+            }),
+        }
+        let rows = &sorted_rows;
+
+        let total_w = ui.available_width().max(640.0);
+        let w_size = 90.0;
+        let w_status = 195.0;
+        let w_speed = 95.0;
+        let w_eta = 85.0;
+        let w_conns = 65.0;
+        let w_host = 135.0;
+        let w_name = (total_w - w_size - w_status - w_speed - w_eta - w_conns - w_host).max(160.0);
+
+        let header_h = 34.0;
+        let (h_rect, h_resp) = ui.allocate_exact_size(Vec2::new(total_w, header_h), Sense::click());
+        let p = ui.painter();
+        p.rect_filled(h_rect, CornerRadius::same(7), theme::BG_CARD_ELEVATED);
+        p.rect_stroke(h_rect, CornerRadius::same(7), Stroke::new(1.0f32, theme::BORDER), StrokeKind::Inside);
+
+        let cols = [
+            ("Dosya Adı", w_name, Some(SortCol::Name)),
+            ("Boyut", w_size, Some(SortCol::Size)),
+            ("Durum & İlerleme", w_status, Some(SortCol::Status)),
+            ("Aktarım Hızı", w_speed, Some(SortCol::Speed)),
+            ("Kalan Süre", w_eta, None),
+            ("Parça", w_conns, None),
+            ("Kaynak", w_host, None),
+        ];
+
+        let mut x = h_rect.min.x + 12.0;
+        for (idx, (title, cw, sort_opt)) in cols.iter().enumerate() {
+            if idx > 0 {
+                p.line_segment(
+                    [Pos2::new(x - 6.0, h_rect.min.y + 8.0), Pos2::new(x - 6.0, h_rect.max.y - 8.0)],
+                    Stroke::new(1.0f32, theme::BORDER_SUBTLE),
+                );
+            }
+            let label = match sort_opt {
+                Some(sc) if *sc == self.sort_col => {
+                    if self.sort_asc { format!("{title} ▲") } else { format!("{title} ▼") }
+                }
+                _ => (*title).to_string(),
+            };
+            p.text(
+                Pos2::new(x, h_rect.center().y),
+                egui::Align2::LEFT_CENTER,
+                label,
+                egui::FontId::proportional(11.5),
+                if sort_opt.is_some_and(|sc| sc == self.sort_col) { theme::ACCENT_CYAN } else { theme::TEXT_SECONDARY },
+            );
+            if h_resp.clicked() {
+                if let (Some(sc), Some(pos)) = (sort_opt, h_resp.interact_pointer_pos()) {
+                    if pos.x >= x - 6.0 && pos.x < x + cw - 6.0 {
+                        if self.sort_col == *sc {
+                            self.sort_asc = !self.sort_asc;
+                        } else {
+                            self.sort_col = *sc;
+                            self.sort_asc = true;
+                        }
+                    }
+                }
+            }
+            x += cw;
+        }
+
+        ui.add_space(4.0);
+
+        if rows.is_empty() {
+            let avail_h = ui.available_height().max(260.0);
+            egui::Frame::new()
+                .fill(theme::BG_CARD)
+                .stroke(Stroke::new(1.0f32, theme::BORDER_SUBTLE))
+                .corner_radius(CornerRadius::same(10))
+                .inner_margin(Margin::same(24))
+                .show(ui, |ui| {
+                    ui.set_min_height((avail_h - 8.0).max(240.0));
+                    ui.set_width(ui.available_width());
+                    ui.vertical_centered(|ui| {
+                        ui.add_space(22.0);
+                        widgets::draw_nova_logo(ui, 62.0);
+                        ui.add_space(12.0);
+                        ui.label(
+                            RichText::new("NOVA Download Manager Hazır")
+                                .size(19.0)
+                                .strong()
+                                .color(theme::TEXT_PRIMARY),
+                        );
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new("16 bağlantılı motorla hızlı indirme başlatmak için bir eylem seçin veya .txt URL listesi sürükleyin")
+                                .size(12.5)
+                                .color(theme::TEXT_SECONDARY),
+                        );
+                        ui.add_space(22.0);
+
+                        ui.horizontal(|ui| {
+                            let grid_w = 225.0 * 3.0 + 16.0;
+                            let pad = ((ui.available_width() - grid_w) / 2.0).max(0.0);
+                            ui.add_space(pad);
+
+                            if widgets::quick_action_card(
+                                ui,
+                                "Yeni İndirme Başlat",
+                                "Doğrudan URL veya dosya bağlantısı",
+                                ToolbarIcon::AddUrl,
+                                theme::ACCENT_CYAN,
+                            )
+                            .clicked()
+                            {
+                                self.modal = ActiveModal::AddUrl;
+                            }
+                            if widgets::quick_action_card(
+                                ui,
+                                "Link Collector",
+                                "PrivateBin & sayfa linklerini çöz",
+                                ToolbarIcon::Collector,
+                                theme::PURPLE,
+                            )
+                            .clicked()
+                            {
+                                self.modal = ActiveModal::LinkCollector;
+                            }
+                            if widgets::quick_action_card(
+                                ui,
+                                "Tarayıcı Eklentisi",
+                                "Chrome, Edge, Brave veya Firefox",
+                                ToolbarIcon::Extension,
+                                theme::ACCENT_GLOW,
+                            )
+                            .clicked()
+                            {
+                                self.modal = ActiveModal::Extensions;
+                            }
+                        });
+                    });
+                });
+            return;
+        }
+
+        let row_h = 44.0;
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show_rows(ui, row_h, rows.len(), |ui, range| {
+                for idx in range {
+                    let item = &rows[idx];
+                    let is_sel = self.selected_id.as_deref() == Some(item.id.as_str());
+                    let (r_rect, resp) = ui.allocate_exact_size(
+                        Vec2::new(total_w, row_h),
+                        Sense::click(),
+                    );
+                    let hover_t = ui.ctx().animate_bool_responsive(resp.id, resp.hovered());
+
+                    let bg = if is_sel {
+                        Color32::from_rgb(21, 37, 65)
+                    } else if hover_t > 0.05 {
+                        Color32::from_rgb(
+                            (13.0 + hover_t * 14.0) as u8,
+                            (19.0 + hover_t * 19.0) as u8,
+                            (32.0 + hover_t * 28.0) as u8,
+                        )
+                    } else if idx % 2 == 0 {
+                        Color32::from_rgb(12, 18, 30)
+                    } else {
+                        Color32::from_rgb(15, 22, 36)
+                    };
+
+                    let rp = ui.painter();
+                    rp.rect_filled(r_rect, CornerRadius::same(5), bg);
+                    if is_sel {
+                        let accent_bar = Rect::from_min_size(r_rect.min, Vec2::new(3.5, row_h));
+                        rp.rect_filled(accent_bar, CornerRadius::same(2), theme::ACCENT_CYAN);
+                    }
+                    rp.line_segment(
+                        [Pos2::new(r_rect.min.x, r_rect.max.y), Pos2::new(r_rect.max.x, r_rect.max.y)],
+                        Stroke::new(1.0f32, theme::BORDER_SUBTLE),
+                    );
+
+                    let mut cx = r_rect.min.x + 12.0;
+                    let cy = r_rect.center().y;
+
+                    let cat = item.category();
+                    let cat_col = match cat {
+                        FileCategory::Archives => theme::PURPLE,
+                        FileCategory::Programs => theme::ACCENT_BLUE,
+                        FileCategory::Videos => theme::ACCENT_CYAN,
+                        FileCategory::Documents => theme::WARNING,
+                        FileCategory::Other => theme::TEXT_SECONDARY,
+                    };
+                    rp.circle_filled(Pos2::new(cx + 3.0, cy - 6.0), 3.5, cat_col);
+
+                    let display_name = truncate_str(&item.file_name, ((w_name - 42.0) / 7.0) as usize);
+                    rp.text(
+                        Pos2::new(cx + 14.0, cy - 7.0),
+                        egui::Align2::LEFT_CENTER,
+                        display_name,
+                        egui::FontId::proportional(12.5),
+                        theme::TEXT_PRIMARY,
+                    );
+                    let sub_line = if let Some(err) = &item.error_message {
+                        format!("{} • {}", cat.tag(), truncate_str(err, 40))
+                    } else {
+                        format!("{} • {}", cat.tag(), truncate_str(&item.destination_dir, 38))
+                    };
+                    rp.text(
+                        Pos2::new(cx + 14.0, cy + 9.0),
+                        egui::Align2::LEFT_CENTER,
+                        sub_line,
+                        egui::FontId::proportional(10.0),
+                        if item.error_message.is_some() { theme::DANGER } else { theme::TEXT_MUTED },
+                    );
+                    cx += w_name;
+
+                    let size_txt = item.total_bytes.map(format_bytes).unwrap_or_else(|| "-".to_string());
+                    rp.text(
+                        Pos2::new(cx, cy),
+                        egui::Align2::LEFT_CENTER,
+                        size_txt,
+                        egui::FontId::proportional(11.5),
+                        theme::TEXT_SECONDARY,
+                    );
+                    cx += w_size;
+
+                    let prog = item.progress();
+                    let status_col = match item.status {
+                        DownloadStatus::Completed => theme::SUCCESS,
+                        DownloadStatus::Downloading | DownloadStatus::Probing => theme::ACCENT_CYAN,
+                        DownloadStatus::Paused | DownloadStatus::Queued => theme::WARNING,
+                        DownloadStatus::Failed | DownloadStatus::Cancelled => theme::DANGER,
+                    };
+                    let bar_rect = Rect::from_min_size(
+                        Pos2::new(cx, cy + 6.0),
+                        Vec2::new(w_status - 22.0, 5.5),
+                    );
+                    rp.rect_filled(bar_rect, CornerRadius::same(3), theme::BG_INPUT);
+                    if prog > 0.0 {
+                        let fill_w = (bar_rect.width() * prog.clamp(0.0, 1.0)).max(6.0);
+                        rp.rect_filled(
+                            Rect::from_min_size(bar_rect.min, Vec2::new(fill_w, 5.5)),
+                            CornerRadius::same(3),
+                            status_col,
+                        );
+                    }
+                    let status_label = format!("{} ({:.0}%)", item.status.label_tr(), prog * 100.0);
+                    rp.text(
+                        Pos2::new(cx, cy - 7.0),
+                        egui::Align2::LEFT_CENTER,
+                        status_label,
+                        egui::FontId::proportional(11.0),
+                        status_col,
+                    );
+                    cx += w_status;
+
+                    rp.text(
+                        Pos2::new(cx, cy),
+                        egui::Align2::LEFT_CENTER,
+                        format_speed(item.speed_bps),
+                        egui::FontId::proportional(11.5),
+                        if item.status == DownloadStatus::Downloading {
+                            theme::ACCENT_GLOW
+                        } else {
+                            theme::TEXT_MUTED
+                        },
+                    );
+                    cx += w_speed;
+
+                    rp.text(
+                        Pos2::new(cx, cy),
+                        egui::Align2::LEFT_CENTER,
+                        format_eta(item.eta_seconds),
+                        egui::FontId::proportional(11.5),
+                        theme::TEXT_SECONDARY,
+                    );
+                    cx += w_eta;
+
+                    rp.text(
+                        Pos2::new(cx, cy),
+                        egui::Align2::LEFT_CENTER,
+                        format!("{}x", item.connections),
+                        egui::FontId::proportional(11.5),
+                        theme::TEXT_SECONDARY,
+                    );
+                    cx += w_conns;
+
+                    rp.text(
+                        Pos2::new(cx, cy),
+                        egui::Align2::LEFT_CENTER,
+                        truncate_str(&item.source_host, 18),
+                        egui::FontId::proportional(11.5),
+                        theme::TEXT_MUTED,
+                    );
+
+                    if resp.clicked() || resp.secondary_clicked() {
+                        self.selected_id = Some(item.id.clone());
+                    }
+                    if resp.double_clicked() {
+                        if item.status == DownloadStatus::Completed {
+                            let _ = open::that(item.full_path());
+                        } else {
+                            self.selected_id = Some(item.id.clone());
+                            self.modal = ActiveModal::SegmentDetail;
+                        }
+                    }
+
+                    resp.context_menu(|ui| {
+                        if matches!(
+                            item.status,
+                            DownloadStatus::Paused | DownloadStatus::Failed | DownloadStatus::Cancelled
+                        ) {
+                            if ui.button("İndirmeyi Başlat / Devam Et").clicked() {
+                                let _ = self.cmd_tx.send(WorkerCmd::Send(IpcRequest::Resume { id: item.id.clone() }));
+                                ui.close_menu();
+                            }
+                        } else if item.status != DownloadStatus::Completed {
+                            if ui.button("Duraklat").clicked() {
+                                let _ = self.cmd_tx.send(WorkerCmd::Send(IpcRequest::Pause { id: item.id.clone() }));
+                                ui.close_menu();
+                            }
+                        }
+
+                        if ui.button("16-Parça Bağlantı Detayı").clicked() {
+                            self.selected_id = Some(item.id.clone());
+                            self.modal = ActiveModal::SegmentDetail;
+                            ui.close_menu();
+                        }
+                        if item.status == DownloadStatus::Completed && ui.button("Dosyayı Aç").clicked() {
+                            let _ = open::that(item.full_path());
+                            ui.close_menu();
+                        }
+                        if ui.button("Klasörü Aç").clicked() {
+                            let _ = open::that(&item.destination_dir);
+                            ui.close_menu();
+                        }
+                        if ui.button("URL'yi Kopyala").clicked() {
+                            ui.ctx().copy_text(item.url.clone());
+                            self.toast = Some(("URL panoya kopyalandı".into(), false, Instant::now()));
+                            ui.close_menu();
+                        }
+                        if ui.button("İndirme Adresini Yenile...").clicked() {
+                            self.refresh_id = item.id.clone();
+                            self.refresh_url_input = item.url.clone();
+                            self.modal = ActiveModal::RefreshUrl;
+                            ui.close_menu();
+                        }
+                        if item.status == DownloadStatus::Completed && ui.button("SHA-256 Bütünlük Doğrula...").clicked() {
+                            self.hash_target_id = item.id.clone();
+                            self.hash_target_name = item.file_name.clone();
+                            self.hash_computed = None;
+                            self.hash_expected.clear();
+                            self.hash_busy = true;
+                            self.modal = ActiveModal::HashCheck;
+                            let _ = self.cmd_tx.send(WorkerCmd::Send(IpcRequest::ComputeHash { id: item.id.clone() }));
+                            ui.close_menu();
+                        }
+                        ui.separator();
+                        if ui.button("Listeden Sil").clicked() {
+                            let _ = self.cmd_tx.send(WorkerCmd::Send(IpcRequest::Remove {
+                                id: item.id.clone(),
+                                delete_file: false,
+                            }));
+                            ui.close_menu();
+                        }
+                        if ui.button("Diskten ve Listeden Sil").clicked() {
+                            let _ = self.cmd_tx.send(WorkerCmd::Send(IpcRequest::Remove {
+                                id: item.id.clone(),
+                                delete_file: true,
+                            }));
+                            ui.close_menu();
+                        }
+                    });
+                }
+            });
+    }
+
+    fn render_modals(&mut self, ctx: &egui::Context) {
+        match self.modal {
+            ActiveModal::None => {}
+            ActiveModal::AddUrl => {
+                let mut open = true;
+                egui::Window::new("Yeni İndirme Ekle")
+                    .open(&mut open)
+                    .collapsible(false)
+                    .resizable(false)
+                    .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+                    .default_width(520.0)
+                    .max_width(520.0)
+                    .show(ctx, |ui| {
+                        ui.label(RichText::new("İndirme URL'si").color(theme::TEXT_SECONDARY));
+                        let url_resp = ui.add(
+                            egui::TextEdit::singleline(&mut self.add_url)
+                                .hint_text("https://...")
+                                .desired_width(f32::INFINITY),
+                        );
+
+                        ui.add_space(6.0);
+                        ui.label(RichText::new("Dosya Adı (isteğe bağlı)").color(theme::TEXT_SECONDARY));
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.add_name)
+                                .hint_text("Otomatik algılanır")
+                                .desired_width(f32::INFINITY),
+                        );
+
+                        ui.add_space(6.0);
+                        ui.label(RichText::new("Kayıt Klasörü").color(theme::TEXT_SECONDARY));
+                        ui.horizontal(|ui| {
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.add_dir)
+                                    .desired_width(395.0),
+                            );
+                            if ui.button("Seç...").clicked() {
+                                if let Some(path) = rfd::FileDialog::new().pick_folder() {
+                                    self.add_dir = path.to_string_lossy().into_owned();
+                                }
+                            }
+                        });
+
+                        ui.add_space(8.0);
+                        ui.horizontal(|ui| {
+                            ui.label("Bağlantı Sayısı:");
+                            ui.add(egui::Slider::new(&mut self.add_conns, 1..=16));
+                        });
+                        ui.add_space(6.0);
+                        widgets::toggle_switch(
+                            ui,
+                            &mut self.add_auto_start,
+                            "Otomatik Başlat",
+                            "Eklendikten hemen sonra 16 parça ile indirmeye başla",
+                        );
+
+                        let submit_enter =
+                            url_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+
+                        ui.add_space(12.0);
+                        ui.horizontal(|ui| {
+                            if widgets::primary_button(ui, "İndirmeyi Başlat").clicked() || submit_enter {
+                                let url = self.add_url.trim().to_string();
+                                if !url.is_empty() {
+                                    let _ = self.cmd_tx.send(WorkerCmd::Send(IpcRequest::Enqueue {
+                                        url,
+                                        file_name: if self.add_name.trim().is_empty() {
+                                            None
+                                        } else {
+                                            Some(self.add_name.trim().to_string())
+                                        },
+                                        destination_dir: Some(self.add_dir.clone()),
+                                        connections: Some(self.add_conns),
+                                        auto_start: self.add_auto_start,
+                                        referrer: None,
+                                        cookies: None,
+                                    }));
+                                    self.add_url.clear();
+                                    self.add_name.clear();
+                                    self.modal = ActiveModal::None;
+                                }
+                            }
+                            if ui.button("İptal").clicked() {
+                                self.modal = ActiveModal::None;
+                            }
+                        });
+                    });
+                if !open {
+                    self.modal = ActiveModal::None;
+                }
+            }
+            ActiveModal::BatchUrls => {
+                let mut open = true;
+                egui::Window::new("Toplu URL Ekle")
+                    .open(&mut open)
+                    .collapsible(false)
+                    .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+                    .default_width(600.0)
+                    .max_width(600.0)
+                    .show(ctx, |ui| {
+                        let extracted = extract_http_urls(&self.batch_text);
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new("Bağlantıları alt alta veya metin olarak yapıştırın:")
+                                    .color(theme::TEXT_SECONDARY),
+                            );
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                ui.label(
+                                    RichText::new(format!("{} geçerli URL", extracted.len()))
+                                        .size(12.0)
+                                        .strong()
+                                        .color(if extracted.is_empty() {
+                                            theme::TEXT_MUTED
+                                        } else {
+                                            theme::ACCENT_CYAN
+                                        }),
+                                );
+                            });
+                        });
+                        ui.add_space(4.0);
+                        ui.add(
+                            egui::TextEdit::multiline(&mut self.batch_text)
+                                .hint_text("https://ornek.com/dosya1.zip\nhttps://ornek.com/dosya2.rar")
+                                .desired_rows(9)
+                                .desired_width(f32::INFINITY),
+                        );
+
+                        ui.add_space(8.0);
+                        ui.label(RichText::new("Kayıt Klasörü").color(theme::TEXT_SECONDARY));
+                        ui.horizontal(|ui| {
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.batch_dir)
+                                    .desired_width(470.0),
+                            );
+                            if ui.button("Seç...").clicked() {
+                                if let Some(path) = rfd::FileDialog::new().pick_folder() {
+                                    self.batch_dir = path.to_string_lossy().into_owned();
+                                }
+                            }
+                        });
+
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            ui.label("Bağlantı Sayısı:");
+                            ui.add(egui::Slider::new(&mut self.batch_conns, 1..=16));
+                        });
+                        ui.add_space(4.0);
+                        widgets::toggle_switch(
+                            ui,
+                            &mut self.batch_auto_start,
+                            "Otomatik Başlat",
+                            "Eklenen tüm bağlantıları sırayla indir",
+                        );
+
+                        ui.add_space(10.0);
+                        ui.horizontal(|ui| {
+                            let btn_label = if extracted.is_empty() {
+                                "Kuyruğa Ekle".to_string()
+                            } else {
+                                format!("Kuyruğa Ekle ({})", extracted.len())
+                            };
+                            if widgets::primary_button(ui, &btn_label).clicked() {
+                                if extracted.is_empty() {
+                                    self.toast = Some((
+                                        "Geçerli http:// veya https:// bağlantısı bulunamadı.".into(),
+                                        true,
+                                        Instant::now(),
+                                    ));
+                                } else {
+                                    let _ = self.cmd_tx.send(WorkerCmd::Send(
+                                        IpcRequest::EnqueueBatch {
+                                            urls: extracted,
+                                            destination_dir: Some(self.batch_dir.clone()),
+                                            connections: Some(self.batch_conns),
+                                            auto_start: self.batch_auto_start,
+                                        },
+                                    ));
+                                    self.batch_text.clear();
+                                    self.modal = ActiveModal::None;
+                                }
+                            }
+                            if ui.button("Temizle").clicked() {
+                                self.batch_text.clear();
+                            }
+                            if ui.button("Kapat").clicked() {
+                                self.modal = ActiveModal::None;
+                            }
+                        });
+                    });
+                if !open {
+                    self.modal = ActiveModal::None;
+                }
+            }
+            ActiveModal::LinkCollector => {
+                let mut open = true;
+                egui::Window::new("Link Collector & PrivateBin Çözücü")
+                    .open(&mut open)
+                    .collapsible(false)
+                    .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+                    .default_width(700.0)
+                    .max_width(700.0)
+                    .show(ctx, |ui| {
+                        ui.label(
+                            RichText::new("Sayfa veya şifreli PrivateBin bağlantısı (ör. paste.fitgirl-repacks.site):")
+                                .color(theme::TEXT_SECONDARY),
+                        );
+                        ui.horizontal(|ui| {
+                            let url_resp = ui.add(
+                                egui::TextEdit::singleline(&mut self.collector_url)
+                                    .hint_text("https://...")
+                                    .desired_width(520.0),
+                            );
+                            if url_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                                self.start_collector_search();
+                            }
+                            let btn_lbl = if self.collector_busy { "Çözülüyor..." } else { "Bağlantıları Bul" };
+                            if widgets::primary_button(ui, btn_lbl).clicked() && !self.collector_busy {
+                                self.start_collector_search();
+                            }
+                        });
+
+                        if self.collector_busy {
+                            ui.add_space(6.0);
+                            ui.horizontal(|ui| {
+                                ui.spinner();
+                                ui.label(
+                                    RichText::new("Sayfa taranıyor ve şifreli linkler çözülüyor...")
+                                        .color(theme::ACCENT_CYAN),
+                                );
+                            });
+                        }
+
+                        if let Some(err) = &self.collector_error {
+                            ui.add_space(6.0);
+                            ui.label(RichText::new(format!("Hata: {err}")).color(theme::DANGER).strong());
+                        }
+
+                        if let Some(title) = &self.collector_title {
+                            ui.add_space(6.0);
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new(title).color(theme::ACCENT_CYAN).strong());
+                                ui.label(
+                                    RichText::new(format!("• {} bağlantı", self.collector_links.len()))
+                                        .size(11.5)
+                                        .color(theme::TEXT_SECONDARY),
+                                );
+                            });
+                        }
+
+                        if !self.collector_links.is_empty() {
+                            ui.add_space(6.0);
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.collector_filter)
+                                    .hint_text("Bulunan linklerde filtrele (ör. .part01, mediafire, pdf)...")
+                                    .desired_width(f32::INFINITY),
+                            );
+                        } else if self.collector_searched && !self.collector_busy && self.collector_error.is_none() {
+                            ui.add_space(8.0);
+                            ui.label(
+                                RichText::new("Bu sayfada indirilebilir dosya bağlantısı bulunamadı.")
+                                    .color(theme::WARNING),
+                            );
+                        }
+
+                        ui.add_space(6.0);
+                        let filter_q = self.collector_filter.trim().to_ascii_lowercase();
+                        egui::ScrollArea::vertical().max_height(250.0).show(ui, |ui| {
+                            for link in &mut self.collector_links {
+                                if !filter_q.is_empty()
+                                    && !link.file_name.to_ascii_lowercase().contains(&filter_q)
+                                    && !link.host.to_ascii_lowercase().contains(&filter_q)
+                                    && !link.url.to_ascii_lowercase().contains(&filter_q)
+                                {
+                                    continue;
+                                }
+                                ui.horizontal(|ui| {
+                                    ui.checkbox(&mut link.selected, "");
+                                    ui.label(RichText::new(&link.file_name).strong());
+                                    ui.label(
+                                        RichText::new(format!("[{}]", link.kind))
+                                            .size(10.5)
+                                            .color(theme::ACCENT_CYAN),
+                                    );
+                                    ui.label(
+                                        RichText::new(format!("({})", link.host))
+                                            .size(11.0)
+                                            .color(theme::TEXT_MUTED),
+                                    );
+                                })
+                                .response
+                                .on_hover_text(&link.url);
+                            }
+                        });
+
+                        ui.add_space(8.0);
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("Kayıt:").color(theme::TEXT_SECONDARY));
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.collector_dir)
+                                    .desired_width(490.0),
+                            );
+                            if ui.button("Seç...").clicked() {
+                                if let Some(path) = rfd::FileDialog::new().pick_folder() {
+                                    self.collector_dir = path.to_string_lossy().into_owned();
+                                }
+                            }
+                        });
+
+                        ui.add_space(8.0);
+                        let selected_count = self.collector_links.iter().filter(|l| l.selected).count();
+                        ui.horizontal(|ui| {
+                            if ui.button("Tümünü Seç").clicked() {
+                                for l in &mut self.collector_links {
+                                    l.selected = true;
+                                }
+                            }
+                            if ui.button("Seçimi Kaldır").clicked() {
+                                for l in &mut self.collector_links {
+                                    l.selected = false;
+                                }
+                            }
+                            let dl_lbl = format!("Seçilenleri İndir ({selected_count})");
+                            if widgets::primary_button(ui, &dl_lbl).clicked() {
+                                let urls: Vec<String> = self
+                                    .collector_links
+                                    .iter()
+                                    .filter(|l| l.selected)
+                                    .map(|l| l.url.clone())
+                                    .collect();
+                                if urls.is_empty() {
+                                    self.toast = Some((
+                                        "Lütfen en az bir bağlantı seçin.".into(),
+                                        true,
+                                        Instant::now(),
+                                    ));
+                                } else {
+                                    let _ = self.cmd_tx.send(WorkerCmd::Send(
+                                        IpcRequest::EnqueueBatch {
+                                            urls,
+                                            destination_dir: Some(self.collector_dir.clone()),
+                                            connections: Some(self.settings.default_connections),
+                                            auto_start: true,
+                                        },
+                                    ));
+                                    self.modal = ActiveModal::None;
+                                }
+                            }
+                            if ui.button("Kapat").clicked() {
+                                self.modal = ActiveModal::None;
+                            }
+                        });
+                    });
+                if !open {
+                    self.modal = ActiveModal::None;
+                }
+            }
+            ActiveModal::SegmentDetail => {
+                let mut open = true;
+                let item_opt = self
+                    .selected_id
+                    .as_ref()
+                    .and_then(|id| self.items.iter().find(|i| &i.id == id))
+                    .cloned();
+
+                egui::Window::new("16-Parça Bağlantı ve Hız Analizi")
+                    .open(&mut open)
+                    .collapsible(false)
+                    .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+                    .default_width(600.0)
+                    .max_width(600.0)
+                    .show(ctx, |ui| {
+                        if let Some(item) = item_opt {
+                            ui.label(RichText::new(&item.file_name).size(15.0).strong());
+                            ui.label(RichText::new(&item.url).size(11.0).color(theme::TEXT_MUTED));
+                            ui.add_space(8.0);
+
+                            let samples: Vec<f64> = self.speed_history.iter().copied().collect();
+                            widgets::draw_sparkline(ui, &samples, 70.0);
+                            ui.add_space(10.0);
+
+                            egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
+                                for seg in &item.segments {
+                                    ui.horizontal(|ui| {
+                                        ui.set_min_width(560.0);
+                                        ui.label(
+                                            RichText::new(format!("Parça #{:02}", seg.index + 1))
+                                                .strong()
+                                                .size(12.0),
+                                        );
+                                        let col = match seg.state {
+                                            SegmentState::Completed => theme::SUCCESS,
+                                            SegmentState::Active => theme::ACCENT_CYAN,
+                                            SegmentState::Failed => theme::DANGER,
+                                            SegmentState::Pending => theme::TEXT_MUTED,
+                                        };
+                                        ui.scope(|ui| {
+                                            ui.set_width(300.0);
+                                            widgets::draw_progress_bar(ui, seg.progress(), 7.0, col);
+                                        });
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "{:.0}% • {}",
+                                                seg.progress() * 100.0,
+                                                format_speed(seg.speed_bps)
+                                            ))
+                                            .size(11.5)
+                                            .color(theme::TEXT_SECONDARY),
+                                        );
+                                    });
+                                }
+                            });
+                        } else {
+                            ui.label("Kayıt bulunamadı.");
+                        }
+                    });
+                if !open {
+                    self.modal = ActiveModal::None;
+                }
+            }
+            ActiveModal::Extensions => {
+                let mut open = true;
+                let base = install_dir().join("extensions");
+                let chrome_path = base.join("chromium");
+                let firefox_path = base.join("firefox");
+
+                egui::Window::new("Tarayıcı Eklentileri Kurulumu")
+                    .open(&mut open)
+                    .collapsible(false)
+                    .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+                    .default_width(580.0)
+                    .max_width(580.0)
+                    .show(ctx, |ui| {
+                        setting_card(ui, "Chrome / Edge / Brave (Geliştirici Modu)", |ui| {
+                            ui.label(
+                                RichText::new("Açılan sayfada Geliştirici Modu'nu açın -> Paketi açılmış öğe yükle -> Ctrl+V")
+                                    .size(11.5)
+                                    .color(theme::TEXT_SECONDARY),
+                            );
+                            ui.label(
+                                RichText::new(chrome_path.to_string_lossy().as_ref())
+                                    .size(11.5)
+                                    .color(theme::ACCENT_CYAN),
+                            );
+                            ui.add_space(4.0);
+                            ui.horizontal(|ui| {
+                                if widgets::primary_button(ui, "Chrome Eklentileri").clicked() {
+                                    ctx.copy_text(chrome_path.to_string_lossy().into_owned());
+                                    open_browser_url("chrome", "chrome://extensions");
+                                    self.toast = Some(("Yol kopyalandı! Chrome'da Ctrl+V ile klasörü seçin.".into(), false, Instant::now()));
+                                }
+                                if ui.button("Edge").clicked() {
+                                    ctx.copy_text(chrome_path.to_string_lossy().into_owned());
+                                    open_browser_url("msedge", "edge://extensions");
+                                    self.toast = Some(("Yol kopyalandı! Edge'de Ctrl+V ile klasörü seçin.".into(), false, Instant::now()));
+                                }
+                                if ui.button("Brave").clicked() {
+                                    ctx.copy_text(chrome_path.to_string_lossy().into_owned());
+                                    open_browser_url("brave", "brave://extensions");
+                                    self.toast = Some(("Yol kopyalandı! Brave'de Ctrl+V ile klasörü seçin.".into(), false, Instant::now()));
+                                }
+                                if ui.button("Klasör").clicked() {
+                                    let _ = open::that(&chrome_path);
+                                }
+                            });
+                        });
+
+                        ui.add_space(10.0);
+                        setting_card(ui, "Firefox (about:debugging)", |ui| {
+                            ui.label(
+                                RichText::new(firefox_path.to_string_lossy().as_ref())
+                                    .size(11.5)
+                                    .color(theme::ACCENT_CYAN),
+                            );
+                            ui.add_space(4.0);
+                            ui.horizontal(|ui| {
+                                if ui.button("Yolu Kopyala").clicked() {
+                                    ctx.copy_text(firefox_path.to_string_lossy().into_owned());
+                                    self.toast = Some(("Firefox eklenti yolu panoya kopyalandı".into(), false, Instant::now()));
+                                }
+                                if ui.button("Firefox Sayfasını Aç").clicked() {
+                                    open_browser_url("firefox", "about:debugging#/runtime/this-firefox");
+                                }
+                                if ui.button("Klasör").clicked() {
+                                    let _ = open::that(&firefox_path);
+                                }
+                            });
+                        });
+                    });
+                if !open {
+                    self.modal = ActiveModal::None;
+                }
+            }
+            ActiveModal::Settings => {
+                let mut open = true;
+                let mut close_after = false;
+
+                egui::Window::new("NOVA Ayarlar Merkezi")
+                    .open(&mut open)
+                    .collapsible(false)
+                    .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+                    .default_width(680.0)
+                    .max_width(680.0)
+                    .show(ctx, |ui| {
+                        ui.horizontal(|ui| {
+                            // Left vertical tab rail
+                            ui.vertical(|ui| {
+                                ui.set_width(165.0);
+                                settings_rail_btn(ui, &mut self.settings_tab, SettingsTab::General, "Genel");
+                                settings_rail_btn(ui, &mut self.settings_tab, SettingsTab::ConnectionSpeed, "Bağlantı & Hız");
+                                settings_rail_btn(ui, &mut self.settings_tab, SettingsTab::NetworkProxy, "Ağ & Proxy");
+                                settings_rail_btn(ui, &mut self.settings_tab, SettingsTab::BrowserSystem, "Tarayıcı & Sistem");
+                            });
+
+                            ui.separator();
+
+                            // Right content area
+                            ui.vertical(|ui| {
+                                ui.set_min_width(470.0);
+                                ui.set_min_height(320.0);
+
+                                match self.settings_tab {
+                                    SettingsTab::General => {
+                                        setting_card(ui, "İndirme Klasörü", |ui| {
+                                            ui.label(
+                                                RichText::new("Tarayıcıdan veya uygulama içinden başlatılan tüm indirmelerin varsayılan hedefi")
+                                                    .size(11.0)
+                                                    .color(theme::TEXT_SECONDARY),
+                                            );
+                                            ui.add_space(4.0);
+                                            ui.horizontal(|ui| {
+                                                ui.add(
+                                                    egui::TextEdit::singleline(&mut self.settings.download_dir)
+                                                        .desired_width(340.0),
+                                                );
+                                                if ui.button("Seç...").clicked() {
+                                                    if let Some(path) = rfd::FileDialog::new().pick_folder() {
+                                                        self.settings.download_dir = path.to_string_lossy().into_owned();
+                                                    }
+                                                }
+                                                if ui.button("Aç").clicked() {
+                                                    let _ = open::that(&self.settings.download_dir);
+                                                }
+                                            });
+                                        });
+                                        ui.add_space(10.0);
+                                        setting_card(ui, "Başlangıç Davranışı", |ui| {
+                                            widgets::toggle_switch(
+                                                ui,
+                                                &mut self.settings.start_with_windows,
+                                                "Windows ile Otomatik Başlat",
+                                                "Arka plan indirme ajanını sistem açılışında hazır tutar",
+                                            );
+                                        });
+                                        ui.add_space(10.0);
+                                        setting_card(ui, "Tüm İndirmeler Bitince", |ui| {
+                                            ui.horizontal(|ui| {
+                                                ui.selectable_value(&mut self.settings.post_download_action, PostDownloadAction::None, "Hiçbir Şey Yapma");
+                                                ui.selectable_value(&mut self.settings.post_download_action, PostDownloadAction::Sleep, "Uyku Moduna Al");
+                                                ui.selectable_value(&mut self.settings.post_download_action, PostDownloadAction::Shutdown, "Bilgisayarı Kapat (30 sn)");
+                                            });
+                                        });
+                                    }
+                                    SettingsTab::ConnectionSpeed => {
+                                        setting_card(ui, "Çoklu Parça ve Eşzamanlılık", |ui| {
+                                            ui.horizontal(|ui| {
+                                                ui.label("Eşzamanlı İndirme Limiti:");
+                                                ui.add(egui::Slider::new(&mut self.settings.max_concurrent_downloads, 1..=8));
+                                            });
+                                            ui.horizontal(|ui| {
+                                                ui.label("Varsayılan Parça Sayısı:");
+                                                ui.add(egui::Slider::new(&mut self.settings.default_connections, 1..=32));
+                                            });
+                                            ui.horizontal(|ui| {
+                                                ui.label("Otomatik Yeniden Deneme:");
+                                                ui.add(egui::Slider::new(&mut self.settings.max_retries, 0..=10));
+                                            });
+                                        });
+                                        ui.add_space(10.0);
+                                        setting_card(ui, "Bant Genişliği Sınırı", |ui| {
+                                            ui.horizontal(|ui| {
+                                                ui.label("Genel Hız Limiti (KB/s, 0 = Limitsiz):");
+                                                ui.add(
+                                                    egui::DragValue::new(&mut self.settings.speed_limit_kbps)
+                                                        .speed(128.0)
+                                                        .range(0..=1_000_000),
+                                                );
+                                            });
+                                            ui.add_space(4.0);
+                                            ui.horizontal(|ui| {
+                                                if ui.small_button("Limitsiz").clicked() {
+                                                    self.settings.speed_limit_kbps = 0;
+                                                }
+                                                if ui.small_button("1 MB/s").clicked() {
+                                                    self.settings.speed_limit_kbps = 1024;
+                                                }
+                                                if ui.small_button("5 MB/s").clicked() {
+                                                    self.settings.speed_limit_kbps = 5120;
+                                                }
+                                                if ui.small_button("10 MB/s").clicked() {
+                                                    self.settings.speed_limit_kbps = 10240;
+                                                }
+                                            });
+                                        });
+                                    }
+                                    SettingsTab::NetworkProxy => {
+                                        setting_card(ui, "Proxy Sunucusu", |ui| {
+                                            ui.label(
+                                                RichText::new("HTTP veya SOCKS5 proxy adresi (ör. http://127.0.0.1:8080)")
+                                                    .size(11.0)
+                                                    .color(theme::TEXT_SECONDARY),
+                                            );
+                                            ui.add(
+                                                egui::TextEdit::singleline(&mut self.settings.proxy_url)
+                                                    .hint_text("Boş bırakılırsa doğrudan bağlantı kullanılır")
+                                                    .desired_width(f32::INFINITY),
+                                            );
+                                        });
+                                        ui.add_space(10.0);
+                                        setting_card(ui, "HTTP User-Agent", |ui| {
+                                            ui.add(
+                                                egui::TextEdit::singleline(&mut self.settings.custom_user_agent)
+                                                    .desired_width(f32::INFINITY),
+                                            );
+                                            ui.add_space(4.0);
+                                            if ui.small_button("Varsayılan Chrome User-Agent'a Sıfırla").clicked() {
+                                                self.settings.custom_user_agent = AppSettings::default().custom_user_agent;
+                                            }
+                                        });
+                                    }
+                                    SettingsTab::BrowserSystem => {
+                                        let base = install_dir().join("extensions");
+                                        let chrome_path = base.join("chromium");
+                                        setting_card(ui, "Pano İzleme", |ui| {
+                                            widgets::toggle_switch(
+                                                ui,
+                                                &mut self.settings.clipboard_monitor,
+                                                "Panoya Kopyalanan Linkleri Otomatik Yakala",
+                                                "Arşiv, kurulum ve desteklenen hoster linkleri kopyalanınca indirme penceresini açar",
+                                            );
+                                        });
+                                        ui.add_space(10.0);
+                                        setting_card(ui, "Tarayıcı & Veri Klasörleri", |ui| {
+                                            ui.label(
+                                                RichText::new(chrome_path.to_string_lossy().as_ref())
+                                                    .size(11.0)
+                                                    .color(theme::ACCENT_CYAN),
+                                            );
+                                            ui.add_space(6.0);
+                                            ui.horizontal(|ui| {
+                                                if ui.button("Eklenti Kurulumu").clicked() {
+                                                    self.modal = ActiveModal::Extensions;
+                                                }
+                                                if ui.button("Veri & Ayar Klasörünü Aç").clicked() {
+                                                    let _ = open::that(data_dir());
+                                                }
+                                            });
+                                        });
+                                        ui.add_space(10.0);
+                                        setting_card(ui, "Programı Kaldır", |ui| {
+                                            ui.label(
+                                                RichText::new("NOVA'yı, arka plan ajanını ve kayıt defteri girdilerini temizler.")
+                                                    .size(11.0)
+                                                    .color(theme::TEXT_SECONDARY),
+                                            );
+                                            ui.add_space(4.0);
+                                            if widgets::danger_button(ui, "Programı Kaldır (Tam Temizlik)").clicked() {
+                                                if let Some(uninstaller) = nova_ipc::find_sibling_exe("nova-installer.exe") {
+                                                    let _ = std::process::Command::new(uninstaller)
+                                                        .arg("--uninstall")
+                                                        .spawn();
+                                                    std::process::exit(0);
+                                                } else {
+                                                    self.toast = Some(("Kaldırıcı bulunamadı (nova-installer.exe)".into(), true, Instant::now()));
+                                                }
+                                            }
+                                        });
+                                    }
+                                }
+                            });
+                        });
+
+                        ui.add_space(12.0);
+                        ui.separator();
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            if widgets::primary_button(ui, "Ayarları Kaydet").clicked() {
+                                let _ = self.cmd_tx.send(WorkerCmd::Send(IpcRequest::UpdateSettings {
+                                    settings: self.settings.clone(),
+                                }));
+                                close_after = true;
+                            }
+                            if ui.button("Varsayılana Sıfırla").clicked() {
+                                self.settings = AppSettings::default();
+                                self.toast = Some(("Varsayılan ayarlar yüklendi (kaydetmek için 'Ayarları Kaydet'e basın).".into(), false, Instant::now()));
+                            }
+                            if ui.button("Kapat").clicked() {
+                                close_after = true;
+                            }
+                        });
+                    });
+                if !open || close_after {
+                    self.modal = ActiveModal::None;
+                }
+            }
+            ActiveModal::RefreshUrl => {
+                let mut open = true;
+                let mut close_after = false;
+                egui::Window::new("İndirme Adresini Yenile")
+                    .open(&mut open)
+                    .collapsible(false)
+                    .resizable(false)
+                    .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+                    .default_width(520.0)
+                    .show(ctx, |ui| {
+                        ui.label(
+                            RichText::new("Süresi dolan link yerine yeni bağlantıyı yapıştırın; mevcut indirilen parçalar korunur.")
+                                .size(11.5)
+                                .color(theme::TEXT_SECONDARY),
+                        );
+                        ui.add_space(8.0);
+                        ui.add(egui::TextEdit::singleline(&mut self.refresh_url_input).desired_width(f32::INFINITY));
+                        ui.add_space(10.0);
+                        ui.horizontal(|ui| {
+                            if widgets::primary_button(ui, "Güncelle ve Devam Et").clicked() {
+                                let _ = self.cmd_tx.send(WorkerCmd::Send(IpcRequest::RefreshUrl {
+                                    id: self.refresh_id.clone(),
+                                    new_url: self.refresh_url_input.clone(),
+                                }));
+                                close_after = true;
+                            }
+                            if ui.button("İptal").clicked() {
+                                close_after = true;
+                            }
+                        });
+                    });
+                if !open || close_after {
+                    self.modal = ActiveModal::None;
+                }
+            }
+            ActiveModal::HashCheck => {
+                let mut open = true;
+                let mut close_after = false;
+                egui::Window::new("SHA-256 Bütünlük Doğrulama")
+                    .open(&mut open)
+                    .collapsible(false)
+                    .resizable(false)
+                    .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+                    .default_width(540.0)
+                    .show(ctx, |ui| {
+                        ui.label(RichText::new(&self.hash_target_name).strong().color(theme::TEXT_PRIMARY));
+                        ui.add_space(8.0);
+                        if self.hash_busy {
+                            ui.horizontal(|ui| {
+                                ui.spinner();
+                                ui.label("SHA-256 hesaplanıyor...");
+                            });
+                        } else if let Some(ref actual) = self.hash_computed {
+                            ui.label(RichText::new("Hesaplanan SHA-256:").size(11.5).color(theme::TEXT_SECONDARY));
+                            let mut actual_copy = actual.clone();
+                            ui.add(egui::TextEdit::singleline(&mut actual_copy).desired_width(f32::INFINITY));
+                            ui.add_space(6.0);
+                            ui.label(RichText::new("Beklenen SHA-256 (isteğe bağlı):").size(11.5).color(theme::TEXT_SECONDARY));
+                            ui.add(egui::TextEdit::singleline(&mut self.hash_expected).desired_width(f32::INFINITY));
+                            let exp = self.hash_expected.trim().to_ascii_lowercase();
+                            if !exp.is_empty() {
+                                ui.add_space(6.0);
+                                if exp == *actual {
+                                    ui.label(RichText::new("Eşleşti — Dosya bütünlüğü doğrulandı.").strong().color(theme::SUCCESS));
+                                } else {
+                                    ui.label(RichText::new("Uyuşmuyor — Hash değerleri farklı!").strong().color(theme::DANGER));
+                                }
+                            }
+                        }
+                        ui.add_space(10.0);
+                        ui.horizontal(|ui| {
+                            if let Some(ref actual) = self.hash_computed {
+                                if ui.button("Hash'i Kopyala").clicked() {
+                                    ctx.copy_text(actual.clone());
+                                    self.toast = Some(("SHA-256 panoya kopyalandı".into(), false, Instant::now()));
+                                }
+                            }
+                            if ui.button("Kapat").clicked() {
+                                close_after = true;
+                            }
+                        });
+                    });
+                if !open || close_after {
+                    self.modal = ActiveModal::None;
+                }
+            }
+        }
+    }
+}
+
+fn setting_card(ui: &mut egui::Ui, title: &str, add_contents: impl FnOnce(&mut egui::Ui)) {
+    egui::Frame::new()
+        .fill(theme::BG_CARD)
+        .stroke(Stroke::new(1.0f32, theme::BORDER))
+        .corner_radius(CornerRadius::same(10))
+        .inner_margin(Margin::same(12))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(RichText::new(title).size(13.0).strong().color(theme::TEXT_PRIMARY));
+            ui.add_space(4.0);
+            add_contents(ui);
+        });
+}
+
+fn telemetry_pill(
+    ui: &mut egui::Ui,
+    title: &str,
+    value: &str,
+    subtitle: &str,
+    accent: Color32,
+) {
+    egui::Frame::new()
+        .fill(theme::BG_CARD)
+        .stroke(Stroke::new(1.0f32, theme::BORDER))
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(Margin::symmetric(12, 8))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                let (dot_r, _) = ui.allocate_exact_size(Vec2::splat(7.0), Sense::hover());
+                ui.painter().circle_filled(dot_r.center(), 3.5, accent);
+                ui.label(RichText::new(title).size(10.0).strong().color(theme::TEXT_MUTED));
+            });
+            ui.label(RichText::new(value).size(16.0).strong().color(theme::TEXT_PRIMARY));
+            ui.label(RichText::new(subtitle).size(10.5).color(theme::TEXT_SECONDARY));
+        });
+}
+
+fn settings_rail_btn(
+    ui: &mut egui::Ui,
+    current: &mut SettingsTab,
+    target: SettingsTab,
+    label: &str,
+) {
+    let active = *current == target;
+    let btn = egui::Button::new(
+        RichText::new(label)
+            .size(12.5)
+            .strong()
+            .color(if active { Color32::WHITE } else { theme::TEXT_SECONDARY }),
+    )
+    .min_size(Vec2::new(155.0, 34.0))
+    .fill(if active { theme::ACCENT_BLUE } else { theme::BG_CARD })
+    .stroke(Stroke::new(
+        1.0f32,
+        if active { theme::ACCENT_CYAN } else { theme::BORDER_SUBTLE },
+    ))
+    .corner_radius(CornerRadius::same(8));
+
+    if ui.add(btn).clicked() {
+        *current = target;
+    }
+    ui.add_space(4.0);
+}
+
+fn extract_http_urls(text: &str) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    let mut idx = 0;
+
+    while let Some(rel) = text[idx..]
+        .find("https://")
+        .into_iter()
+        .chain(text[idx..].find("http://"))
+        .min()
+    {
+        let start = idx + rel;
+        let rest = &text[start..];
+        let end_rel = rest
+            .find(|c: char| {
+                c.is_whitespace()
+                    || matches!(c, '"' | '\'' | '<' | '>' | '[' | ']' | '{' | '}' | '\\' | '`')
+            })
+            .unwrap_or(rest.len());
+        let candidate = rest[..end_rel].trim_end_matches(|c: char| matches!(c, ',' | ';' | '.' | ')'));
+        idx = start + end_rel.max(1);
+
+        if url::Url::parse(candidate).is_ok() && seen.insert(candidate.to_string()) {
+            out.push(candidate.to_string());
+        }
+    }
+    out
+}
+
+fn truncate_str(s: &str, max_chars: usize) -> String {
+    let chars: Vec<char> = s.chars().collect();
+    if chars.len() <= max_chars || max_chars < 4 {
+        s.to_string()
+    } else {
+        let mut out: String = chars[..max_chars - 1].iter().collect();
+        out.push('…');
+        out
+    }
+}
+
+fn toolbar_divider(ui: &mut egui::Ui) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(8.0, 44.0), Sense::hover());
+    ui.painter().line_segment(
+        [Pos2::new(rect.center().x, rect.min.y + 4.0), Pos2::new(rect.center().x, rect.max.y - 4.0)],
+        Stroke::new(1.0f32, theme::BORDER),
+    );
+}
+
+fn sidebar_section_label(ui: &mut egui::Ui, text: &str) {
+    ui.label(
+        RichText::new(text)
+            .size(10.5)
+            .strong()
+            .color(theme::TEXT_MUTED),
+    );
+    ui.add_space(3.0);
+}
+
+fn nav_item(
+    ui: &mut egui::Ui,
+    current: &mut NavFilter,
+    target: NavFilter,
+    icon: NavIcon,
+    label: &str,
+    badge: Option<usize>,
+) {
+    let active = *current == target;
+    let id = ui.make_persistent_id(("nav", label));
+    let mut is_hovered = false;
+
+    let inner_resp = egui::Frame::new()
+        .fill(if active {
+            Color32::from_rgba_unmultiplied(6, 182, 212, 28)
+        } else {
+            Color32::TRANSPARENT
+        })
+        .stroke(if active {
+            Stroke::new(1.0f32, Color32::from_rgba_unmultiplied(6, 182, 212, 125))
+        } else {
+            Stroke::NONE
+        })
+        .corner_radius(CornerRadius::same(7))
+        .inner_margin(Margin::symmetric(10, 7))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                let icon_col = if active { theme::ACCENT_CYAN } else { theme::TEXT_MUTED };
+                let text_col = if active { theme::TEXT_PRIMARY } else { theme::TEXT_SECONDARY };
+                widgets::draw_nav_icon(ui, icon, icon_col);
+                ui.add_space(2.0);
+                ui.label(RichText::new(label).size(12.5).color(text_col));
+                if let Some(n) = badge {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(
+                            RichText::new(n.to_string())
+                                .size(11.0)
+                                .strong()
+                                .color(if active { theme::ACCENT_CYAN } else { theme::TEXT_MUTED }),
+                        );
+                    });
+                }
+            });
+        });
+
+    let rect = inner_resp.response.rect;
+    let resp = inner_resp.response.interact(Sense::click());
+    if resp.hovered() {
+        is_hovered = true;
+    }
+    let _hover_t = ui.ctx().animate_bool_responsive(id, is_hovered);
+    if active {
+        let bar = Rect::from_min_size(
+            Pos2::new(rect.min.x + 1.0, rect.min.y + 5.0),
+            Vec2::new(3.0, (rect.height() - 10.0).max(8.0)),
+        );
+        ui.painter().rect_filled(bar, CornerRadius::same(2), theme::ACCENT_CYAN);
+    }
+
+    if resp.clicked() {
+        *current = target;
+    }
+}
+
+fn worker_loop(cmd_rx: Receiver<WorkerCmd>, evt_tx: Sender<WorkerEvent>, ctx: egui::Context) {
+    let _ = nova_ipc::ensure_agent_and_send(&IpcRequest::Ping);
+
+    while let Ok(cmd) = cmd_rx.recv() {
+        match cmd {
+            WorkerCmd::Refresh => {
+                match nova_ipc::send_request_blocking(&IpcRequest::ListDownloads) {
+                    Ok(IpcResponse::Downloads {
+                        items,
+                        total_speed_bps,
+                    }) => {
+                        let _ = evt_tx.send(WorkerEvent::Downloads {
+                            items,
+                            total_speed: total_speed_bps,
+                            connected: true,
+                        });
+                    }
+                    _ => {
+                        let _ = evt_tx.send(WorkerEvent::Downloads {
+                            items: Vec::new(),
+                            total_speed: 0.0,
+                            connected: false,
+                        });
+                    }
+                }
+            }
+            WorkerCmd::Send(req) => {
+                match nova_ipc::ensure_agent_and_send(&req) {
+                    Ok(IpcResponse::Settings { settings }) => {
+                        let _ = evt_tx.send(WorkerEvent::Settings(settings));
+                    }
+                    Ok(IpcResponse::BatchEnqueued { count }) => {
+                        let _ = evt_tx.send(WorkerEvent::StatusToast(
+                            format!("{count} indirme kuyruğa eklendi."),
+                            false,
+                        ));
+                        if let Ok(IpcResponse::Downloads {
+                            items,
+                            total_speed_bps,
+                        }) = nova_ipc::send_request_blocking(&IpcRequest::ListDownloads)
+                        {
+                            let _ = evt_tx.send(WorkerEvent::Downloads {
+                                items,
+                                total_speed: total_speed_bps,
+                                connected: true,
+                            });
+                        }
+                    }
+                    Ok(IpcResponse::HashResult { id, sha256 }) => {
+                        let _ = evt_tx.send(WorkerEvent::HashComputed { id, sha256 });
+                    }
+                    Ok(IpcResponse::Error { message }) => {
+                        let _ = evt_tx.send(WorkerEvent::StatusToast(message, true));
+                    }
+                    Ok(IpcResponse::Ok { message }) => {
+                        let _ = evt_tx.send(WorkerEvent::StatusToast(message, false));
+                        if let Ok(IpcResponse::Downloads {
+                            items,
+                            total_speed_bps,
+                        }) = nova_ipc::send_request_blocking(&IpcRequest::ListDownloads)
+                        {
+                            let _ = evt_tx.send(WorkerEvent::Downloads {
+                                items,
+                                total_speed: total_speed_bps,
+                                connected: true,
+                            });
+                        }
+                    }
+                    Ok(_) => {
+                        if let Ok(IpcResponse::Downloads {
+                            items,
+                            total_speed_bps,
+                        }) = nova_ipc::send_request_blocking(&IpcRequest::ListDownloads)
+                        {
+                            let _ = evt_tx.send(WorkerEvent::Downloads {
+                                items,
+                                total_speed: total_speed_bps,
+                                connected: true,
+                            });
+                        }
+                    }
+                    Err(e) => {
+                        let _ = evt_tx.send(WorkerEvent::StatusToast(e, true));
+                    }
+                }
+            }
+            WorkerCmd::Collect(url) => {
+                match nova_ipc::ensure_agent_and_send(&IpcRequest::CollectLinks { url }) {
+                    Ok(IpcResponse::Collected {
+                        links,
+                        source_title,
+                    }) => {
+                        let _ = evt_tx.send(WorkerEvent::Collected {
+                            links,
+                            title: source_title,
+                        });
+                    }
+                    Ok(IpcResponse::Error { message }) => {
+                        let _ = evt_tx.send(WorkerEvent::CollectFailed(message));
+                    }
+                    Err(e) => {
+                        let _ = evt_tx.send(WorkerEvent::CollectFailed(e));
+                    }
+                    _ => {
+                        let _ = evt_tx.send(WorkerEvent::CollectFailed(
+                            "Beklenmeyen ajan yanıtı alındı.".into(),
+                        ));
+                    }
+                }
+            }
+        }
+        ctx.request_repaint();
+    }
+}
+
+fn build_window_icon() -> egui::IconData {
+    let w = 64usize;
+    let h = 64usize;
+    let mut rgba = vec![0u8; w * h * 4];
+    for y in 0..h {
+        for x in 0..w {
+            let idx = (y * w + x) * 4;
+            let dx = x as f32 - 31.5;
+            let dy = y as f32 - 31.5;
+            let dist = (dx * dx + dy * dy).sqrt();
+            if dist <= 29.0 {
+                let is_outer_ring = dist >= 25.5;
+                let is_inner_ring = (18.5..=20.2).contains(&dist);
+                if is_outer_ring {
+                    rgba[idx] = 6;
+                    rgba[idx + 1] = 182;
+                    rgba[idx + 2] = 212;
+                    rgba[idx + 3] = 255;
+                } else if is_inner_ring {
+                    rgba[idx] = 37;
+                    rgba[idx + 1] = 99;
+                    rgba[idx + 2] = 235;
+                    rgba[idx + 3] = 220;
+                } else {
+                    rgba[idx] = 13;
+                    rgba[idx + 1] = 21;
+                    rgba[idx + 2] = 39;
+                    rgba[idx + 3] = 255;
+                }
+
+                let in_stem = (29..=34).contains(&x) && (15..=37).contains(&y);
+                let in_head = (30..=45).contains(&y) && (dx.abs() <= (46.0 - y as f32));
+                let in_base = (48..=51).contains(&y) && (20..=43).contains(&x);
+                if in_stem || in_head || in_base {
+                    rgba[idx] = if in_stem { 255 } else if in_base { 6 } else { 56 };
+                    rgba[idx + 1] = if in_stem { 255 } else if in_base { 182 } else { 189 };
+                    rgba[idx + 2] = if in_stem { 255 } else if in_base { 212 } else { 248 };
+                    rgba[idx + 3] = 255;
+                }
+            }
+        }
+    }
+    egui::IconData {
+        rgba,
+        width: w as u32,
+        height: h as u32,
+    }
+}
+
+fn main() -> eframe::Result<()> {
+    let viewport = egui::ViewportBuilder::default()
+        .with_title("NOVA Download Manager")
+        .with_inner_size([1280.0, 780.0])
+        .with_min_inner_size([980.0, 620.0])
+        .with_icon(build_window_icon());
+
+    let options = eframe::NativeOptions {
+        viewport,
+        ..Default::default()
+    };
+
+    eframe::run_native(
+        "NOVA Download Manager",
+        options,
+        Box::new(|cc| Ok(Box::new(NovaApp::new(cc)))),
+    )
+}
+
+fn open_browser_url(browser: &str, url: &str) {
+    let local_app = std::env::var("LOCALAPPDATA").unwrap_or_default();
+    let candidates: Vec<std::path::PathBuf> = match browser {
+        "chrome" => vec![
+            std::path::PathBuf::from(r"C:\Program Files\Google\Chrome\Application\chrome.exe"),
+            std::path::PathBuf::from(r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe"),
+            std::path::PathBuf::from(&local_app).join(r"Google\Chrome\Application\chrome.exe"),
+        ],
+        "msedge" => vec![
+            std::path::PathBuf::from(r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"),
+            std::path::PathBuf::from(r"C:\Program Files\Microsoft\Edge\Application\msedge.exe"),
+        ],
+        "brave" => vec![
+            std::path::PathBuf::from(r"C:\Program Files\BraveSoftware\Brave-Browser\Application\brave.exe"),
+            std::path::PathBuf::from(&local_app).join(r"BraveSoftware\Brave-Browser\Application\brave.exe"),
+        ],
+        "firefox" => vec![
+            std::path::PathBuf::from(r"C:\Program Files\Mozilla Firefox\firefox.exe"),
+            std::path::PathBuf::from(r"C:\Program Files (x86)\Mozilla Firefox\firefox.exe"),
+        ],
+        _ => Vec::new(),
+    };
+
+    for exe in candidates {
+        if exe.exists() && std::process::Command::new(&exe).arg(url).spawn().is_ok() {
+            return;
+        }
+    }
+    let _ = std::process::Command::new("cmd")
+        .args(["/C", "start", "", browser, url])
+        .spawn();
+}

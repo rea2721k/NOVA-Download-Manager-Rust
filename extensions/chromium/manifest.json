@@ -1,0 +1,36 @@
+{
+  "manifest_version": 3,
+  "name": "NOVA Download Manager Connector",
+  "version": "1.0.0",
+  "description": "Sayfadaki indirme bağlantılarını tarar, çözümler ve NOVA Download Manager masaüstü uygulamasına aktarır.",
+  "permissions": [
+    "activeTab",
+    "scripting",
+    "storage",
+    "contextMenus",
+    "downloads",
+    "nativeMessaging"
+  ],
+  "host_permissions": [
+    "<all_urls>"
+  ],
+  "background": {
+    "service_worker": "background.js",
+    "type": "module"
+  },
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "NOVA Download Manager",
+    "default_icon": {
+      "16": "icons/icon16.png",
+      "48": "icons/icon48.png",
+      "128": "icons/icon128.png"
+    }
+  },
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAk0F+vQlmSyAI0XkEX2+a3yE7Ujh7HOmSRqzFZGCUo/gYOQ1Nzkcxs6WVUJ+vD2WE653TPW+VwxffKdKPAlP9DLAGN1V11TyWqNp70k1zUvoxRuDTMs0pCpq+0/mWIebsrEuZ2BZ+DeNT0SRXaPlaBUm8VofmYQ1sN41hvXmIji4wk2NXp2yM2tVqk3OFuip0KP09Cf/p0axCmFpAo+lhf95apovpvLuW/PWbJKD8jrVx1KwmNqtOAe2Bb61i2OHwcY0pZAAWzJqEmZxoeKIPh7aQAdT0wa8i0+VMW75ESeKAJcKJyvixzT/agd4FBBB7Tj/fFgqR7i6gQ5CWgan6YwIDAQAB",
+  "icons": {
+    "16": "icons/icon16.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  }
+}
