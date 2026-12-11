@@ -1,0 +1,23 @@
+[package]
+name = "nova-app"
+version.workspace = true
+edition.workspace = true
+build = "build.rs"
+
+[[bin]]
+name = "nova"
+path = "src/main.rs"
+
+[dependencies]
+nova-core.workspace = true
+nova-ipc.workspace = true
+eframe.workspace = true
+egui.workspace = true
+rfd.workspace = true
+open.workspace = true
+url.workspace = true
+windows-sys.workspace = true
+arboard.workspace = true
+
+[build-dependencies]
+winresource.workspace = true
