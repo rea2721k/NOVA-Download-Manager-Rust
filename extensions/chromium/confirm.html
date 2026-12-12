@@ -1,0 +1,542 @@
+<!DOCTYPE html>
+<html lang="tr">
+<head>
+  <meta charset="UTF-8" />
+  <title>NOVA - İndirme Ekle</title>
+  <style>
+    :root {
+      --bg-canvas: #16161b;
+      --bg-card: #1e1e26;
+      --bg-input: #1a1a22;
+      --bg-btn: #22222c;
+      --bg-menu: #1d1d25;
+      --border: #2e2e3a;
+      --border-hover: #48485c;
+      --cyan: #56ccf2;
+      --indigo: #7c7cf5;
+      --purple: #a855f7;
+      --green: #22c55e;
+      --text: #eaeaf0;
+      --muted: #9494a6;
+    }
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      padding: 0;
+      background: var(--bg-canvas);
+      color: var(--text);
+      font-family: 'Segoe UI', system-ui, -apple-system, sans-serif;
+      font-size: 12.5px;
+      user-select: none;
+      overflow: hidden;
+      height: 100%;
+    }
+    .shell {
+      display: flex;
+      flex-direction: column;
+      height: 100%;
+      padding: 12px 16px 14px;
+      gap: 11px;
+      position: relative;
+    }
+    .header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding-bottom: 8px;
+      border-bottom: 1px solid var(--border);
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 9px;
+    }
+    .brand img {
+      width: 22px;
+      height: 22px;
+      border-radius: 5px;
+    }
+    .title {
+      font-size: 13.5px;
+      font-weight: 600;
+      letter-spacing: 0.1px;
+    }
+    .turbo-badge {
+      font-size: 10.5px;
+      font-weight: 600;
+      color: var(--cyan);
+      background: rgba(86, 204, 242, 0.1);
+      border: 1px solid rgba(86, 204, 242, 0.25);
+      padding: 2px 8px;
+      border-radius: 999px;
+    }
+
+    /* Input group with inline icons */
+    .input-wrap {
+      position: relative;
+      display: flex;
+      align-items: center;
+      background: var(--bg-input);
+      border: 1px solid var(--border);
+      border-radius: 9px;
+      transition: border-color 0.15s ease;
+    }
+    .input-wrap:focus-within {
+      border-color: var(--indigo);
+    }
+    .input-wrap input[type="text"] {
+      flex: 1;
+      min-width: 0;
+      background: transparent;
+      border: none;
+      color: var(--text);
+      font-size: 12.5px;
+      padding: 9px 12px;
+      outline: none;
+    }
+    .input-wrap input[readonly] {
+      color: var(--muted);
+    }
+    .inline-actions {
+      display: flex;
+      align-items: center;
+      gap: 2px;
+      padding-right: 6px;
+    }
+    .icon-inline {
+      width: 28px;
+      height: 28px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      border-radius: 6px;
+      border: none;
+      background: transparent;
+      color: var(--muted);
+      cursor: pointer;
+      transition: background 0.15s ease, color 0.15s ease;
+    }
+    .icon-inline:hover {
+      background: #282834;
+      color: var(--text);
+    }
+    .icon-inline.active {
+      background: #2d2d3c;
+      color: var(--cyan);
+    }
+
+    /* Middle 2-column grid */
+    .mid-grid {
+      display: grid;
+      grid-template-columns: 1fr 142px;
+      gap: 12px;
+      align-items: stretch;
+    }
+    .left-col {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      position: relative;
+    }
+    .right-col {
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      align-items: center;
+      padding: 4px 2px 0;
+    }
+
+    .file-status {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 5px;
+      width: 100%;
+    }
+    .size-row {
+      display: flex;
+      align-items: center;
+      gap: 7px;
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--text);
+    }
+    .size-row svg {
+      color: var(--muted);
+      flex-shrink: 0;
+    }
+    .divider-check {
+      width: 100%;
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      color: var(--green);
+    }
+    .divider-check::before,
+    .divider-check::after {
+      content: "";
+      flex: 1;
+      height: 1px;
+      background: var(--border);
+    }
+
+    .tool-tiles {
+      display: flex;
+      gap: 8px;
+      width: 100%;
+      justify-content: center;
+    }
+    .tile-btn {
+      width: 38px;
+      height: 36px;
+      border-radius: 9px;
+      border: 1px solid var(--border);
+      background: var(--bg-btn);
+      color: var(--text);
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      cursor: pointer;
+      transition: border-color 0.15s ease, background 0.15s ease;
+    }
+    .tile-btn:hover {
+      border-color: var(--border-hover);
+      background: #2a2a36;
+    }
+    .tile-btn.active {
+      border-color: var(--indigo);
+      background: #262638;
+      color: var(--cyan);
+    }
+
+    /* In-popup Folder Dropdown / Browser */
+    .folder-field-wrap {
+      position: relative;
+    }
+    .folder-dropdown {
+      position: absolute;
+      top: calc(100% + 5px);
+      left: 0;
+      right: 0;
+      z-index: 40;
+      background: var(--bg-menu);
+      border: 1px solid var(--border-hover);
+      border-radius: 10px;
+      box-shadow: 0 14px 32px rgba(0, 0, 0, 0.55);
+      padding: 6px;
+      display: none;
+      max-height: 175px;
+      overflow-y: auto;
+    }
+    .folder-dropdown.open {
+      display: block;
+    }
+    .folder-dropdown::-webkit-scrollbar {
+      width: 6px;
+    }
+    .folder-dropdown::-webkit-scrollbar-thumb {
+      background: #353545;
+      border-radius: 3px;
+    }
+    .dd-item {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      width: 100%;
+      padding: 7px 10px;
+      border: none;
+      border-radius: 7px;
+      background: transparent;
+      color: var(--text);
+      font-size: 12px;
+      text-align: left;
+      cursor: pointer;
+      transition: background 0.12s ease;
+    }
+    .dd-item:hover {
+      background: #292936;
+    }
+    .dd-item-left {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      min-width: 0;
+    }
+    .dd-dot {
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      background: var(--cyan);
+      flex-shrink: 0;
+    }
+    .dd-path {
+      color: var(--muted);
+      font-size: 10.5px;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      max-width: 195px;
+    }
+    .dd-sep {
+      height: 1px;
+      background: var(--border);
+      margin: 5px 4px;
+    }
+    .dd-browser-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      padding: 4px 6px 6px;
+      border-bottom: 1px solid var(--border);
+      margin-bottom: 4px;
+    }
+    .dd-browser-path {
+      font-size: 11px;
+      color: var(--muted);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      flex: 1;
+    }
+    .dd-mini-btn {
+      padding: 4px 8px;
+      border-radius: 6px;
+      border: 1px solid var(--border);
+      background: var(--bg-btn);
+      color: var(--text);
+      font-size: 11px;
+      font-weight: 600;
+      cursor: pointer;
+      white-space: nowrap;
+    }
+    .dd-mini-btn:hover {
+      border-color: var(--indigo);
+    }
+    .dd-mini-btn.select-here {
+      border-color: rgba(86, 204, 242, 0.5);
+      color: var(--cyan);
+    }
+
+    /* Inline Settings Popover inside popup */
+    .settings-popover {
+      position: absolute;
+      right: 16px;
+      bottom: 58px;
+      width: 320px;
+      z-index: 45;
+      background: var(--bg-menu);
+      border: 1px solid var(--border-hover);
+      border-radius: 10px;
+      box-shadow: 0 14px 32px rgba(0, 0, 0, 0.55);
+      padding: 12px;
+      display: none;
+      flex-direction: column;
+      gap: 9px;
+    }
+    .settings-popover.open {
+      display: flex;
+    }
+    .pop-row {
+      display: grid;
+      grid-template-columns: 95px 1fr;
+      align-items: center;
+      gap: 8px;
+    }
+    .pop-row label {
+      color: var(--muted);
+      font-size: 11.5px;
+    }
+    .pop-row select {
+      background: var(--bg-input);
+      border: 1px solid var(--border);
+      color: var(--text);
+      border-radius: 7px;
+      padding: 6px 8px;
+      font-size: 12px;
+      outline: none;
+    }
+    .remember-row {
+      display: flex;
+      align-items: center;
+      gap: 7px;
+      font-size: 11.5px;
+      color: var(--muted);
+      cursor: pointer;
+    }
+    .remember-row input {
+      accent-color: var(--indigo);
+    }
+    .pop-footer {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      padding-top: 4px;
+      border-top: 1px solid var(--border);
+    }
+
+    /* Bottom Action Bar */
+    .actions {
+      margin-top: auto;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding-top: 6px;
+    }
+    .actions-left {
+      display: flex;
+      gap: 9px;
+    }
+    .btn {
+      min-width: 84px;
+      padding: 8px 16px;
+      border-radius: 9px;
+      border: 1px solid var(--border);
+      background: var(--bg-btn);
+      color: var(--text);
+      font-size: 12.5px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: background 0.15s ease, border-color 0.15s ease;
+    }
+    .btn:hover {
+      background: #2c2c38;
+      border-color: var(--border-hover);
+    }
+    .btn-primary {
+      min-width: 112px;
+      background:
+        linear-gradient(#1f1f2b, #1f1f2b) padding-box,
+        linear-gradient(90deg, var(--cyan), var(--indigo), var(--purple)) border-box;
+      border: 1.5px solid transparent;
+      color: #ffffff;
+    }
+    .btn-primary:hover {
+      background:
+        linear-gradient(#272738, #272738) padding-box,
+        linear-gradient(90deg, var(--cyan), var(--indigo), var(--purple)) border-box;
+    }
+    .btn-link {
+      background: transparent;
+      border: none;
+      color: var(--muted);
+      font-size: 11.5px;
+      cursor: pointer;
+      padding: 2px 0;
+    }
+    .btn-link:hover {
+      color: var(--text);
+      text-decoration: underline;
+    }
+  </style>
+</head>
+<body>
+  <div class="shell">
+    <div class="header">
+      <div class="brand">
+        <img src="icons/icon48.png" alt="NOVA" />
+        <div class="title">İndirme Ekle</div>
+      </div>
+      <span class="turbo-badge" id="turboBadge">32 Parça • Turbo</span>
+    </div>
+
+    <!-- URL Input -->
+    <div class="input-wrap">
+      <input type="text" id="urlInput" readonly />
+      <div class="inline-actions">
+        <button class="icon-inline" id="copyUrlBtn" type="button" title="Bağlantıyı kopyala">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
+        </button>
+      </div>
+    </div>
+
+    <!-- Folder & Filename + Right Status Cluster -->
+    <div class="mid-grid">
+      <div class="left-col">
+        <div class="folder-field-wrap">
+          <div class="input-wrap">
+            <input type="text" id="dirInput" placeholder="Kayıt klasörü seçin..." />
+            <div class="inline-actions">
+              <button class="icon-inline" id="browseFolderBtn" type="button" title="Popup içinde klasörlere gözat">
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
+              </button>
+              <button class="icon-inline" id="folderDropdownBtn" type="button" title="Hızlı klasörler">
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg>
+              </button>
+            </div>
+          </div>
+          <div class="folder-dropdown" id="folderDropdown"></div>
+        </div>
+
+        <div class="input-wrap">
+          <input type="text" id="fileInput" placeholder="Dosya adı algılanıyor..." />
+        </div>
+      </div>
+
+      <div class="right-col">
+        <div class="file-status">
+          <div class="size-row">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><path d="M14 17.5h7M17.5 14v7"/></svg>
+            <span id="sizePill">Bilinmiyor</span>
+          </div>
+          <div class="divider-check" id="resumeMark" title="Bağlantı doğrulandı">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>
+          </div>
+        </div>
+
+        <div class="tool-tiles">
+          <button class="tile-btn" id="refreshBtn" type="button" title="Dosya adı ve boyutu yeniden kontrol et">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
+          </button>
+          <button class="tile-btn" id="settingsBtn" type="button" title="Kategori ve parça ayarları">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.77 1.02 1.4 1.13H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+          </button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Inline Settings Popover -->
+    <div class="settings-popover" id="settingsPopover">
+      <div class="pop-row">
+        <label for="categorySelect">Kategori</label>
+        <select id="categorySelect">
+          <option value="Genel">Genel</option>
+          <option value="Sıkıştırılmış">Sıkıştırılmış</option>
+          <option value="Programlar">Programlar</option>
+          <option value="Videolar">Videolar</option>
+          <option value="Belgeler">Belgeler</option>
+        </select>
+      </div>
+      <div class="pop-row">
+        <label for="connsSelect">Parça Sayısı</label>
+        <select id="connsSelect">
+          <option value="8">8 Parça</option>
+          <option value="16">16 Parça</option>
+          <option value="24">24 Parça</option>
+          <option value="32" selected>32 Parça (Turbo)</option>
+        </select>
+      </div>
+      <label class="remember-row">
+        <input type="checkbox" id="rememberCheck" checked />
+        <span id="rememberLabel">Bu kategori için seçilen yolu hatırla</span>
+      </label>
+      <div class="pop-footer">
+        <button class="btn-link" id="browserBtn" type="button">Tarayıcıyla İndir</button>
+        <button class="dd-mini-btn" id="closeSettingsBtn" type="button">Tamam</button>
+      </div>
+    </div>
+
+    <!-- Bottom Buttons -->
+    <div class="actions">
+      <div class="actions-left">
+        <button class="btn" id="laterBtn" type="button">Ekle</button>
+        <button class="btn btn-primary" id="startBtn" type="button">İndir</button>
+      </div>
+      <button class="btn" id="cancelBtn" type="button">İptal</button>
+    </div>
+  </div>
+
+  <script src="confirm.js"></script>
+</body>
+</html>
