@@ -1,0 +1,2564 @@
+use chrono::Utc;
+use futures_util::StreamExt;
+use nova_core::{
+    sanitize_filename, AppSettings, DownloadItem, DownloadStatus, PostDownloadAction, SegmentInfo,
+    SegmentState, SqliteStore,
+};
+use sha2::{Digest, Sha256};
+use reqwest::header::{
+    HeaderMap, HeaderValue, ACCEPT, ACCEPT_RANGES, CONTENT_DISPOSITION, CONTENT_LENGTH,
+    CONTENT_RANGE, COOKIE, RANGE, REFERER, USER_AGENT,
+};
+use reqwest::Client;
+use std::collections::HashMap;
+use std::fs::OpenOptions;
+use std::io::{Read, Seek, SeekFrom, Write};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::sync::{Mutex, RwLock};
+use tokio_util::sync::CancellationToken;
+
+const DEFAULT_CHROME_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+const WRITE_BUFFER_SIZE: usize = 4 * 1024 * 1024; // 1 MB lock-free I/O buffer (low RAM, 1 Gbps+)
+
+pub struct DownloadManager {
+    items: Arc<RwLock<Vec<DownloadItem>>>,
+    settings: Arc<RwLock<AppSettings>>,
+    store: Arc<SqliteStore>,
+    tokens: Arc<Mutex<HashMap<String, CancellationToken>>>,
+    client: Client,
+    shutdown_flag: Arc<AtomicBool>,
+}
+
+impl DownloadManager {
+    pub fn new(store: Arc<SqliteStore>) -> Result<Arc<Self>, String> {
+        let initial_items = store.load_downloads();
+        let initial_settings = store.load_settings();
+        let client = build_http_client(&initial_settings)?;
+
+        let manager = Arc::new(Self {
+            items: Arc::new(RwLock::new(initial_items)),
+            settings: Arc::new(RwLock::new(initial_settings)),
+            store,
+            tokens: Arc::new(Mutex::new(HashMap::new())),
+            client,
+            shutdown_flag: Arc::new(AtomicBool::new(false)),
+        });
+
+        if tokio::runtime::Handle::try_current().is_ok() {
+            let weak_mgr = Arc::downgrade(&manager);
+            tokio::spawn(async move {
+                let mut last_sched_min = String::new();
+                let mut retry_counts: HashMap<String, u8> = HashMap::new();
+                loop {
+                    tokio::time::sleep(Duration::from_secs(15)).await;
+                    let Some(mgr) = weak_mgr.upgrade() else {
+                        break;
+                    };
+                    if mgr.shutdown_flag.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    let s = mgr.settings.read().await.clone();
+
+                    // 1. Scheduler check (HH:MM)
+                    if s.schedule_enabled {
+                        let now_hhmm = chrono::Local::now().format("%H:%M").to_string();
+                        if now_hhmm == s.schedule_start_hhmm.trim() && last_sched_min != now_hhmm {
+                            last_sched_min = now_hhmm;
+                            mgr.resume_all().await;
+                        }
+                    }
+
+                    // 2. Auto-resume on transient network drops (up to 3x per item)
+                    if s.auto_retry_network {
+                        let candidates: Vec<String> = {
+                            let guard = mgr.items.read().await;
+                            guard
+                                .iter()
+                                .filter(|i| i.status == DownloadStatus::Failed)
+                                .filter(|i| {
+                                    let err = i.error_message.as_deref().unwrap_or("");
+                                    err.contains("bağlantı")
+                                        || err.contains("zaman aşımı")
+                                        || err.contains("DNS")
+                                        || err.contains("akış")
+                                        || err.contains("erken kapandı")
+                                })
+                                .map(|i| i.id.clone())
+                                .collect()
+                        };
+                        for cid in candidates {
+                            let cnt = retry_counts.entry(cid.clone()).or_insert(0);
+                            if *cnt < 3 {
+                                *cnt += 1;
+                                mgr.resume(&cid).await;
+                            }
+                        }
+                    }
+                }
+            });
+        }
+
+        Ok(manager)
+    }
+
+    pub async fn list_downloads(&self) -> (Vec<DownloadItem>, f64) {
+        let items = self.items.read().await;
+        let total_speed = items
+            .iter()
+            .filter(|i| i.status == DownloadStatus::Downloading)
+            .map(|i| i.speed_bps)
+            .sum();
+        (items.clone(), total_speed)
+    }
+
+    pub async fn active_count(&self) -> usize {
+        let items = self.items.read().await;
+        items.iter().filter(|i| i.status.is_active()).count()
+    }
+
+    pub async fn get_settings(&self) -> AppSettings {
+        self.settings.read().await.clone()
+    }
+
+    pub async fn update_settings(self: &Arc<Self>, new_settings: AppSettings) -> Result<(), String> {
+        self.store.save_settings(&new_settings)?;
+        *self.settings.write().await = new_settings;
+        self.schedule_queue().await;
+        Ok(())
+    }
+
+    pub async fn enqueue(
+        self: &Arc<Self>,
+        url: String,
+        file_name: Option<String>,
+        destination_dir: Option<String>,
+        connections: Option<u8>,
+        auto_start: bool,
+        referrer: Option<String>,
+        cookies: Option<String>,
+    ) -> Result<DownloadItem, String> {
+        let settings = self.settings.read().await.clone();
+        let dest = destination_dir
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(settings.download_dir);
+        let _ = std::fs::create_dir_all(&dest);
+
+        let conns = connections.unwrap_or(settings.default_connections).clamp(1, 32);
+        let mut item = DownloadItem::new(url, file_name, dest, conns, referrer, cookies);
+        if !auto_start {
+            item.status = DownloadStatus::Paused;
+        }
+
+        self.store.upsert_download(&item)?;
+        {
+            let mut guard = self.items.write().await;
+            guard.insert(0, item.clone());
+        }
+
+        if auto_start {
+            self.schedule_queue().await;
+        }
+
+        Ok(item)
+    }
+
+    pub async fn enqueue_batch(
+        self: &Arc<Self>,
+        urls: Vec<String>,
+        destination_dir: Option<String>,
+        connections: Option<u8>,
+        auto_start: bool,
+    ) -> Result<usize, String> {
+        let settings = self.settings.read().await.clone();
+        let dest = destination_dir
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(settings.download_dir);
+        let _ = std::fs::create_dir_all(&dest);
+        let conns = connections.unwrap_or(settings.default_connections).clamp(1, 32);
+
+        let mut added = 0usize;
+        {
+            let mut guard = self.items.write().await;
+            for raw in urls {
+                let u = raw.trim().to_string();
+                if u.is_empty() || (!u.starts_with("http://") && !u.starts_with("https://")) {
+                    continue;
+                }
+                let already_queued_or_active = guard.iter().any(|existing| {
+                    existing.url == u && existing.status.is_active()
+                        || (existing.url == u && existing.status == DownloadStatus::Queued)
+                });
+                if already_queued_or_active {
+                    continue;
+                }
+
+                let mut item = DownloadItem::new(u, None, dest.clone(), conns, None, None);
+                if !auto_start {
+                    item.status = DownloadStatus::Paused;
+                }
+                let _ = self.store.upsert_download(&item);
+                guard.insert(0, item);
+                added += 1;
+            }
+        }
+
+        if auto_start && added > 0 {
+            self.schedule_queue().await;
+        }
+
+        Ok(added)
+    }
+
+    pub async fn pause(self: &Arc<Self>, id: &str) {
+        if let Some(tok) = self.tokens.lock().await.remove(id) {
+            tok.cancel();
+        }
+        let mut guard = self.items.write().await;
+        if let Some(item) = guard.iter_mut().find(|i| i.id == id) {
+            if matches!(
+                item.status,
+                DownloadStatus::Downloading | DownloadStatus::Probing | DownloadStatus::Queued
+            ) {
+                item.status = DownloadStatus::Paused;
+                item.speed_bps = 0.0;
+                item.eta_seconds = None;
+                let _ = self.store.upsert_download(item);
+            }
+        }
+        drop(guard);
+        self.schedule_queue().await;
+    }
+
+    pub async fn resume(self: &Arc<Self>, id: &str) {
+        {
+            let mut guard = self.items.write().await;
+            if let Some(item) = guard.iter_mut().find(|i| i.id == id) {
+                if matches!(
+                    item.status,
+                    DownloadStatus::Paused | DownloadStatus::Failed | DownloadStatus::Cancelled
+                ) {
+                    item.status = DownloadStatus::Queued;
+                    item.error_message = None;
+                    let _ = self.store.upsert_download(item);
+                }
+            }
+        }
+        self.schedule_queue().await;
+    }
+
+    pub async fn cancel(self: &Arc<Self>, id: &str) {
+        if let Some(tok) = self.tokens.lock().await.remove(id) {
+            tok.cancel();
+        }
+        let mut guard = self.items.write().await;
+        if let Some(item) = guard.iter_mut().find(|i| i.id == id) {
+            item.status = DownloadStatus::Cancelled;
+            item.speed_bps = 0.0;
+            item.eta_seconds = None;
+            cleanup_part_files(&item.part_path());
+            let _ = self.store.upsert_download(item);
+        }
+        drop(guard);
+        self.schedule_queue().await;
+    }
+
+    pub async fn remove(self: &Arc<Self>, id: &str, delete_file: bool) {
+        if let Some(tok) = self.tokens.lock().await.remove(id) {
+            tok.cancel();
+        }
+        let mut guard = self.items.write().await;
+        if let Some(pos) = guard.iter().position(|i| i.id == id) {
+            let item = guard.remove(pos);
+            cleanup_part_files(&item.part_path());
+            if delete_file {
+                let _ = std::fs::remove_file(item.full_path());
+            }
+            let _ = self.store.delete_download(&item.id);
+        }
+        drop(guard);
+        self.schedule_queue().await;
+    }
+
+    pub async fn pause_all(self: &Arc<Self>) {
+        let ids: Vec<String> = {
+            let guard = self.items.read().await;
+            guard
+                .iter()
+                .filter(|i| {
+                    matches!(
+                        i.status,
+                        DownloadStatus::Downloading | DownloadStatus::Probing | DownloadStatus::Queued
+                    )
+                })
+                .map(|i| i.id.clone())
+                .collect()
+        };
+        for id in ids {
+            if let Some(tok) = self.tokens.lock().await.remove(&id) {
+                tok.cancel();
+            }
+        }
+        let mut guard = self.items.write().await;
+        for item in guard.iter_mut() {
+            if matches!(
+                item.status,
+                DownloadStatus::Downloading | DownloadStatus::Probing | DownloadStatus::Queued
+            ) {
+                item.status = DownloadStatus::Paused;
+                item.speed_bps = 0.0;
+                item.eta_seconds = None;
+                let _ = self.store.upsert_download(item);
+            }
+        }
+    }
+
+    pub async fn resume_all(self: &Arc<Self>) {
+        {
+            let mut guard = self.items.write().await;
+            for item in guard.iter_mut() {
+                if matches!(item.status, DownloadStatus::Paused | DownloadStatus::Failed) {
+                    item.status = DownloadStatus::Queued;
+                    item.error_message = None;
+                    let _ = self.store.upsert_download(item);
+                }
+            }
+        }
+        self.schedule_queue().await;
+    }
+
+    pub async fn remove_all(&self, delete_file: bool) {
+        {
+            let mut tokens = self.tokens.lock().await;
+            for (_, tok) in tokens.drain() {
+                tok.cancel();
+            }
+        }
+        let removed_items: Vec<DownloadItem> = {
+            let mut guard = self.items.write().await;
+            std::mem::take(&mut *guard)
+        };
+        for item in removed_items {
+            let _ = self.store.delete_download(&item.id);
+            cleanup_part_files(&item.part_path());
+            if delete_file {
+                let _ = std::fs::remove_file(item.full_path());
+            }
+        }
+    }
+
+    pub async fn clear_completed(&self) {
+        let mut guard = self.items.write().await;
+        let to_remove: Vec<String> = guard
+            .iter()
+            .filter(|i| matches!(i.status, DownloadStatus::Completed | DownloadStatus::Cancelled))
+            .map(|i| i.id.clone())
+            .collect();
+        guard.retain(|i| !matches!(i.status, DownloadStatus::Completed | DownloadStatus::Cancelled));
+        for id in to_remove {
+            let _ = self.store.delete_download(&id);
+        }
+    }
+
+    pub async fn refresh_url(self: &Arc<Self>, id: &str, new_url: String) -> Result<(), String> {
+        let trimmed = new_url.trim().to_string();
+        if !trimmed.starts_with("http://") && !trimmed.starts_with("https://") {
+            return Err("Geçerli bir http/https adresi girin".to_string());
+        }
+        if let Some(tok) = self.tokens.lock().await.remove(id) {
+            tok.cancel();
+        }
+        {
+            let mut guard = self.items.write().await;
+            let Some(item) = guard.iter_mut().find(|i| i.id == id) else {
+                return Err("İndirme bulunamadı".to_string());
+            };
+            item.url = trimmed;
+            item.final_url = None;
+            item.error_message = None;
+            item.status = DownloadStatus::Queued;
+            let _ = self.store.upsert_download(item);
+        }
+        self.schedule_queue().await;
+        Ok(())
+    }
+
+    pub async fn compute_sha256(&self, id: &str) -> Result<String, String> {
+        let path = {
+            let guard = self.items.read().await;
+            let Some(item) = guard.iter().find(|i| i.id == id) else {
+                return Err("İndirme bulunamadı".to_string());
+            };
+            item.full_path()
+        };
+        if !path.exists() {
+            return Err("Dosya diskte bulunamadı".to_string());
+        }
+        tokio::task::spawn_blocking(move || -> Result<String, String> {
+            let mut f = std::fs::File::open(&path).map_err(|e| format!("Dosya açılamadı: {e}"))?;
+            let mut hasher = Sha256::new();
+            let mut buf = vec![0u8; 4 * 1024 * 1024];
+            loop {
+                let n = f.read(&mut buf).map_err(|e| format!("Okuma hatası: {e}"))?;
+                if n == 0 {
+                    break;
+                }
+                hasher.update(&buf[..n]);
+            }
+            let digest = hasher.finalize();
+            let mut hex = String::with_capacity(digest.len() * 2);
+            for b in digest {
+                hex.push_str(&format!("{:02x}", b));
+            }
+            Ok(hex)
+        })
+        .await
+        .map_err(|e| format!("Hash görevi hatası: {e}"))?
+    }
+
+    pub async fn shutdown(&self) {
+        self.shutdown_flag.store(true, Ordering::SeqCst);
+        let mut tokens = self.tokens.lock().await;
+        for (_, tok) in tokens.drain() {
+            tok.cancel();
+        }
+        let mut guard = self.items.write().await;
+        for item in guard.iter_mut() {
+            if item.status.is_active() {
+                item.status = DownloadStatus::Paused;
+                item.speed_bps = 0.0;
+                let _ = self.store.upsert_download(item);
+            }
+        }
+    }
+
+    pub fn schedule_queue<'a>(
+        self: &'a Arc<Self>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
+        Box::pin(async move {
+            if self.shutdown_flag.load(Ordering::SeqCst) {
+                return;
+            }
+            let max_concurrent = self.settings.read().await.max_concurrent_downloads.max(1) as usize;
+
+            let to_start: Vec<String> = {
+                let mut guard = self.items.write().await;
+                let active = guard.iter().filter(|i| i.status.is_active()).count();
+                let available = max_concurrent.saturating_sub(active);
+                let mut picked = Vec::new();
+                if available > 0 {
+                    for item in guard.iter_mut().rev() {
+                        if item.status == DownloadStatus::Queued {
+                            item.status = DownloadStatus::Probing;
+                            item.error_message = None;
+                            let _ = self.store.upsert_download(item);
+                            picked.push(item.id.clone());
+                            if picked.len() >= available {
+                                break;
+                            }
+                        }
+                    }
+                }
+                picked
+            };
+
+            for id in to_start {
+                let mgr = Arc::clone(self);
+                tokio::spawn(async move {
+                    mgr.run_download_task(id).await;
+                });
+            }
+        })
+    }
+
+    async fn run_download_task(self: Arc<Self>, id: String) {
+        let token = CancellationToken::new();
+        self.tokens.lock().await.insert(id.clone(), token.clone());
+
+        let snapshot = {
+            let guard = self.items.read().await;
+            guard.iter().find(|i| i.id == id).cloned()
+        };
+
+        let Some(mut item) = snapshot else {
+            self.tokens.lock().await.remove(&id);
+            return;
+        };
+
+        let settings_snap = self.settings.read().await.clone();
+        let client = build_http_client(&settings_snap).unwrap_or_else(|_| self.client.clone());
+        let dl_client = build_download_client(&settings_snap).unwrap_or_else(|_| client.clone());
+        let max_retries = settings_snap.max_retries;
+        let speed_limit_bps = settings_snap.speed_limit_kbps.saturating_mul(1024);
+
+        // 1. Resolve hoster landing pages (FuckingFast, Gofile, Pixeldrain, MediaFire, Buzzheavier)
+        let resolved_url = match resolve_hoster_url(&client, &item.url, &token).await {
+            Ok(u) => u,
+            Err(err) => {
+                if !token.is_cancelled() {
+                    self.mark_failed(&id, err).await;
+                }
+                self.tokens.lock().await.remove(&id);
+                self.schedule_queue().await;
+                return;
+            }
+        };
+        if resolved_url != item.url {
+            item.final_url = Some(resolved_url.clone());
+        }
+        let mut probe_item = item.clone();
+        probe_item.url = resolved_url;
+
+        // 1b. Handle HLS (.m3u8) playlists natively
+        if probe_item.url.to_ascii_lowercase().contains(".m3u8") {
+            match download_hls_playlist(
+                Arc::clone(&self),
+                &id,
+                &dl_client,
+                &mut item,
+                &probe_item.url,
+                &token,
+            )
+            .await
+            {
+                Ok(()) => {}
+                Err(e) => {
+                    if !token.is_cancelled() {
+                        self.mark_failed(&id, e).await;
+                    }
+                }
+            }
+            self.tokens.lock().await.remove(&id);
+            self.schedule_queue().await;
+            return;
+        }
+
+        // 2. Probe URL
+        let probe = match probe_url(&client, &probe_item, &token).await {
+            Ok(p) => p,
+            Err(err) => {
+                if !token.is_cancelled() {
+                    self.mark_failed(&id, err).await;
+                }
+                self.tokens.lock().await.remove(&id);
+                self.schedule_queue().await;
+                return;
+            }
+        };
+
+        if token.is_cancelled() {
+            self.tokens.lock().await.remove(&id);
+            return;
+        }
+
+        item.final_url = Some(probe.final_url.clone());
+        item.supports_ranges = probe.supports_ranges;
+        if let Some(total) = probe.total_bytes {
+            item.total_bytes = Some(total);
+        }
+        if let Some(suggested_name) = probe.file_name {
+            if item.downloaded_bytes == 0 {
+                item.file_name = sanitize_filename(&suggested_name);
+            }
+        }
+
+        if item.downloaded_bytes == 0 {
+            item.connections = settings_snap.default_connections.clamp(1, 32);
+        }
+
+        let use_multi = item.supports_ranges
+            && item.total_bytes.unwrap_or(0) >= 512 * 1024
+            && item.connections > 1;
+
+        if use_multi {
+            let total = item.total_bytes.unwrap();
+            let same_total = !item.segments.is_empty()
+                && item.segments.last().map(|s| s.end + 1).unwrap_or(0) == total;
+            if !same_total {
+                item.segments = build_segments(total, item.connections);
+                item.downloaded_bytes = 0;
+            }
+        } else {
+            let total = item.total_bytes.unwrap_or(0);
+            item.segments = vec![SegmentInfo {
+                index: 0,
+                start: 0,
+                end: total.saturating_sub(1),
+                downloaded: item.downloaded_bytes,
+                speed_bps: 0.0,
+                state: SegmentState::Pending,
+            }];
+        }
+
+        item.status = DownloadStatus::Downloading;
+        {
+            let mut guard = self.items.write().await;
+            if let Some(target) = guard.iter_mut().find(|i| i.id == id) {
+                *target = item.clone();
+                let _ = self.store.upsert_download(target);
+            }
+        }
+
+        let _ = std::fs::create_dir_all(&item.destination_dir);
+        let part_path = item.part_path();
+        let fresh_start = item.downloaded_bytes == 0;
+        let single_file: Option<Arc<std::sync::Mutex<std::fs::File>>> = if !use_multi {
+            match OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .open(&part_path)
+            {
+                Ok(f) => Some(Arc::new(std::sync::Mutex::new(f))),
+                Err(e) => {
+                    self.mark_failed(&id, format!("Dosya oluşturulamadı: {e}"))
+                        .await;
+                    self.tokens.lock().await.remove(&id);
+                    self.schedule_queue().await;
+                    return;
+                }
+            }
+        } else {
+            None
+        };
+
+        let target_url = item.final_url.clone().unwrap_or_else(|| item.url.clone());
+        let user_agent = if settings_snap.custom_user_agent.trim().is_empty() {
+            DEFAULT_CHROME_UA.to_string()
+        } else {
+            settings_snap.custom_user_agent.trim().to_string()
+        };
+        let total_ctr = Arc::new(AtomicU64::new(item.downloaded_bytes));
+        let mut run_error: Option<String> = None;
+
+        if use_multi {
+            let writer = match DiskWriterHandle::spawn(&part_path, fresh_start, item.total_bytes) {
+                Ok(w) => w,
+                Err(e) => {
+                    self.mark_failed(&id, e).await;
+                    self.tokens.lock().await.remove(&id);
+                    self.schedule_queue().await;
+                    return;
+                }
+            };
+            let pool = Arc::new(WorkPool::from_segments(&item.segments));
+            let seg_ctrs: Vec<Arc<AtomicU64>> = item
+                .segments
+                .iter()
+                .map(|s| Arc::new(AtomicU64::new(s.downloaded)))
+                .collect();
+            let tls_connector: Option<Arc<tokio_native_tls::TlsConnector>> =
+                native_tls::TlsConnector::new()
+                    .ok()
+                    .map(|c| Arc::new(tokio_native_tls::TlsConnector::from(c)));
+            let dns_cache = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
+            let n_workers = item.segments.len().max(1);
+            let per_seg_limit = if speed_limit_bps > 0 {
+                (speed_limit_bps / n_workers as u64).max(16 * 1024)
+            } else {
+                0
+            };
+
+            let mut handles = Vec::with_capacity(n_workers);
+            for idx in 0..n_workers {
+                let h = tokio::spawn(run_work_stealing_worker(
+                    idx,
+                    dl_client.clone(),
+                    tls_connector.clone(),
+                    Arc::clone(&dns_cache),
+                    user_agent.clone(),
+                    target_url.clone(),
+                    item.referrer.clone(),
+                    item.cookies.clone(),
+                    Arc::clone(&pool),
+                    Arc::clone(&total_ctr),
+                    Arc::clone(&seg_ctrs[idx]),
+                    writer.tx_for_worker(idx),
+                    writer.recycle_rx(),
+                    token.clone(),
+                    max_retries,
+                    per_seg_limit,
+                ));
+                handles.push(h);
+            }
+
+            let mut last_bytes = total_ctr.load(Ordering::Relaxed);
+            let mut last_seg_bytes: Vec<u64> = seg_ctrs.iter().map(|c| c.load(Ordering::Relaxed)).collect();
+            let mut last_tick = Instant::now();
+            let mut ema_speed = 0.0f64;
+            let mut persist_tick = 0u32;
+
+            while !handles.iter().all(|h| h.is_finished()) {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                let now = Instant::now();
+                let dt = now.duration_since(last_tick).as_secs_f64().max(0.05);
+                last_tick = now;
+
+                let cur_bytes = total_ctr.load(Ordering::Relaxed);
+                let delta = cur_bytes.saturating_sub(last_bytes);
+                last_bytes = cur_bytes;
+                let inst_speed = delta as f64 / dt;
+                ema_speed = if ema_speed <= 1.0 {
+                    inst_speed
+                } else {
+                    ema_speed * 0.65 + inst_speed * 0.35
+                };
+
+                let mut seg_speeds = Vec::with_capacity(seg_ctrs.len());
+                for (i, ctr) in seg_ctrs.iter().enumerate() {
+                    let sb = ctr.load(Ordering::Relaxed);
+                    let sd = sb.saturating_sub(last_seg_bytes[i]);
+                    last_seg_bytes[i] = sb;
+                    seg_speeds.push(sd as f64 / dt);
+                }
+
+                pool.sync_to_segments(&mut item.segments, &seg_speeds);
+                item.downloaded_bytes = cur_bytes;
+                item.speed_bps = ema_speed;
+                item.eta_seconds = item.total_bytes.and_then(|tot| {
+                    if ema_speed > 1.0 && tot > cur_bytes {
+                        Some(((tot - cur_bytes) as f64 / ema_speed) as u64)
+                    } else {
+                        None
+                    }
+                });
+
+                persist_tick += 1;
+                let mut guard = self.items.write().await;
+                if let Some(target) = guard.iter_mut().find(|i| i.id == id) {
+                    if target.status == DownloadStatus::Downloading {
+                        target.downloaded_bytes = item.downloaded_bytes;
+                        target.speed_bps = item.speed_bps;
+                        target.eta_seconds = item.eta_seconds;
+                        target.segments = item.segments.clone();
+                        if persist_tick % 8 == 0 {
+                            let _ = self.store.upsert_download(target);
+                        }
+                    }
+                }
+            }
+
+            for h in handles {
+                match h.await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => {
+                        if run_error.is_none() {
+                            run_error = Some(e);
+                        }
+                    }
+                    Err(e) => {
+                        if run_error.is_none() {
+                            run_error = Some(format!("İş parçacığı hatası: {e}"));
+                        }
+                    }
+                }
+            }
+            if let Err(e) = writer.finish().await {
+                if run_error.is_none() {
+                    run_error = Some(e);
+                }
+            }
+            pool.sync_to_segments(&mut item.segments, &vec![0.0; n_workers]);
+        } else {
+            let f = single_file.expect("single_file must exist when !use_multi");
+            let seg_state = Arc::new(std::sync::Mutex::new(SegmentState::Pending));
+            let single_ctr = Arc::new(AtomicU64::new(0));
+            let h = tokio::spawn(download_single_stream(
+                dl_client.clone(),
+                target_url.clone(),
+                item.referrer.clone(),
+                item.cookies.clone(),
+                f,
+                Arc::clone(&single_ctr),
+                Arc::clone(&seg_state),
+                token.clone(),
+                speed_limit_bps,
+            ));
+
+            let mut last_bytes = 0u64;
+            let mut last_tick = Instant::now();
+            let mut ema_speed = 0.0f64;
+
+            while !h.is_finished() {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                let now = Instant::now();
+                let dt = now.duration_since(last_tick).as_secs_f64().max(0.05);
+                last_tick = now;
+
+                let cur_bytes = single_ctr.load(Ordering::Relaxed);
+                let delta = cur_bytes.saturating_sub(last_bytes);
+                last_bytes = cur_bytes;
+                total_ctr.store(cur_bytes, Ordering::Relaxed);
+
+                let inst_speed = delta as f64 / dt;
+                ema_speed = if ema_speed <= 1.0 {
+                    inst_speed
+                } else {
+                    ema_speed * 0.65 + inst_speed * 0.35
+                };
+
+                item.downloaded_bytes = cur_bytes;
+                item.speed_bps = ema_speed;
+                if let Some(seg) = item.segments.first_mut() {
+                    seg.downloaded = cur_bytes;
+                    seg.speed_bps = ema_speed;
+                    if let Ok(st) = seg_state.lock() {
+                        seg.state = *st;
+                    }
+                }
+                item.eta_seconds = item.total_bytes.and_then(|tot| {
+                    if ema_speed > 1.0 && tot > cur_bytes {
+                        Some(((tot - cur_bytes) as f64 / ema_speed) as u64)
+                    } else {
+                        None
+                    }
+                });
+
+                let mut guard = self.items.write().await;
+                if let Some(target) = guard.iter_mut().find(|i| i.id == id) {
+                    if target.status == DownloadStatus::Downloading {
+                        target.downloaded_bytes = item.downloaded_bytes;
+                        target.speed_bps = item.speed_bps;
+                        target.eta_seconds = item.eta_seconds;
+                        target.segments = item.segments.clone();
+                    }
+                }
+            }
+
+            match h.await {
+                Ok(Ok(())) => {
+                    total_ctr.store(single_ctr.load(Ordering::Relaxed), Ordering::Relaxed);
+                }
+                Ok(Err(e)) => run_error = Some(e),
+                Err(e) => run_error = Some(format!("Tek akış hatası: {e}")),
+            }
+        }
+
+        if token.is_cancelled() {
+            let final_bytes = total_ctr.load(Ordering::Relaxed);
+            let mut guard = self.items.write().await;
+            if let Some(target) = guard.iter_mut().find(|i| i.id == id) {
+                target.downloaded_bytes = final_bytes;
+                target.speed_bps = 0.0;
+                target.eta_seconds = None;
+                target.segments = item.segments.clone();
+                let _ = self.store.upsert_download(target);
+            }
+        } else if let Some(err) = run_error {
+            self.mark_failed(&id, err).await;
+        } else {
+            let final_dest = unique_destination_path(&item.destination_dir, &item.file_name);
+            if let Err(e) = std::fs::rename(&part_path, &final_dest) {
+                self.mark_failed(&id, format!("Dosya tamamlanamadı: {e}"))
+                    .await;
+            } else {
+                let final_bytes = item
+                    .total_bytes
+                    .unwrap_or_else(|| total_ctr.load(Ordering::Relaxed));
+                let mut guard = self.items.write().await;
+                if let Some(target) = guard.iter_mut().find(|i| i.id == id) {
+                    if let Some(name) = final_dest.file_name().and_then(|n| n.to_str()) {
+                        target.file_name = name.to_string();
+                    }
+                    target.downloaded_bytes = final_bytes;
+                    target.total_bytes = Some(final_bytes);
+                    target.status = DownloadStatus::Completed;
+                    target.speed_bps = 0.0;
+                    target.eta_seconds = None;
+                    target.completed_at = Some(Utc::now());
+                    target.error_message = None;
+                    target.segments = item.segments.clone();
+                    let _ = self.store.upsert_download(target);
+                }
+            }
+        }
+
+        self.tokens.lock().await.remove(&id);
+        self.schedule_queue().await;
+
+        if !self.shutdown_flag.load(Ordering::SeqCst) {
+            let remaining_active_or_queued = {
+                let guard = self.items.read().await;
+                guard
+                    .iter()
+                    .any(|i| i.status.is_active() || i.status == DownloadStatus::Queued)
+            };
+            if !remaining_active_or_queued {
+                let action = self.settings.read().await.post_download_action;
+                #[cfg(windows)]
+                match action {
+                    PostDownloadAction::None => {}
+                    PostDownloadAction::Shutdown => {
+                        let _ = std::process::Command::new("shutdown")
+                            .args(["/s", "/t", "30", "/c", "NOVA Download Manager: Tüm indirmeler tamamlandı."])
+                            .spawn();
+                    }
+                    PostDownloadAction::Sleep => {
+                        let _ = std::process::Command::new("rundll32.exe")
+                            .args(["powrprof.dll,SetSuspendState", "0,1,0"])
+                            .spawn();
+                    }
+                }
+                #[cfg(not(windows))]
+                let _ = action;
+            }
+        }
+    }
+
+    async fn mark_failed(&self, id: &str, err: String) {
+        let mut guard = self.items.write().await;
+        if let Some(target) = guard.iter_mut().find(|i| i.id == id) {
+            target.status = DownloadStatus::Failed;
+            target.speed_bps = 0.0;
+            target.eta_seconds = None;
+            target.error_message = Some(err);
+            let _ = self.store.upsert_download(target);
+        }
+    }
+}
+
+fn build_http_client(settings: &AppSettings) -> Result<Client, String> {
+    let mut default_headers = HeaderMap::new();
+    let ua = if settings.custom_user_agent.trim().is_empty() {
+        DEFAULT_CHROME_UA
+    } else {
+        settings.custom_user_agent.trim()
+    };
+    if let Ok(v) = HeaderValue::from_str(ua) {
+        default_headers.insert(USER_AGENT, v);
+    }
+
+    let mut builder = Client::builder()
+        .default_headers(default_headers)
+        .connect_timeout(Duration::from_secs(20))
+        .tcp_nodelay(true)
+        .tcp_keepalive(Some(Duration::from_secs(30)))
+        .pool_idle_timeout(Duration::from_secs(90))
+        .pool_max_idle_per_host(32);
+
+    if !settings.proxy_url.trim().is_empty() {
+        if let Ok(proxy) = reqwest::Proxy::all(settings.proxy_url.trim()) {
+            builder = builder.proxy(proxy);
+        }
+    }
+
+    builder.build().map_err(|e| format!("HTTP istemci hatası: {e}"))
+}
+
+fn build_download_client(settings: &AppSettings) -> Result<Client, String> {
+    let mut default_headers = HeaderMap::new();
+    let ua = if settings.custom_user_agent.trim().is_empty() {
+        DEFAULT_CHROME_UA
+    } else {
+        settings.custom_user_agent.trim()
+    };
+    if let Ok(v) = HeaderValue::from_str(ua) {
+        default_headers.insert(USER_AGENT, v);
+    }
+
+    // HTTP/1.1 forces one independent TCP connection per parallel Range segment
+    // instead of multiplexing all segments onto a single HTTP/2 socket.
+    let mut builder = Client::builder()
+        .default_headers(default_headers)
+        .http1_only()
+        .no_gzip()
+        .no_brotli()
+        .no_deflate()
+        .connect_timeout(Duration::from_secs(20))
+        .tcp_nodelay(true)
+        .tcp_keepalive(Some(Duration::from_secs(30)))
+        .pool_idle_timeout(Duration::from_secs(90))
+        .pool_max_idle_per_host(64);
+
+    if !settings.proxy_url.trim().is_empty() {
+        if let Ok(proxy) = reqwest::Proxy::all(settings.proxy_url.trim()) {
+            builder = builder.proxy(proxy);
+        }
+    }
+
+    builder.build().map_err(|e| format!("İndirme HTTP istemci hatası: {e}"))
+}
+
+async fn resolve_hoster_url(
+    client: &Client,
+    raw_url: &str,
+    token: &CancellationToken,
+) -> Result<String, String> {
+    let Ok(mut parsed) = url::Url::parse(raw_url) else {
+        return Ok(raw_url.to_string());
+    };
+    parsed.set_fragment(None);
+    let clean_url = parsed.to_string();
+    let lower = clean_url.to_ascii_lowercase();
+
+    // Pixeldrain direct API rewrite
+    if lower.contains("pixeldrain.com/u/") {
+        if let Some(id) = parsed.path_segments().and_then(|mut s| s.nth(1)) {
+            if !id.is_empty() {
+                return Ok(format!("https://pixeldrain.com/api/file/{id}?download"));
+            }
+        }
+    }
+
+    // Gofile API resolution
+    if lower.contains("gofile.io/d/") {
+        if let Some(content_id) = parsed.path_segments().and_then(|mut s| s.nth(1)) {
+            if !content_id.is_empty() {
+                let acc_resp = tokio::select! {
+                    _ = token.cancelled() => return Err("İptal edildi".to_string()),
+                    r = client.post("https://api.gofile.io/accounts").send() => r.map_err(|e| format!("Gofile bağlantı hatası: {e}"))?,
+                };
+                if let Ok(acc_text) = acc_resp.text().await {
+                    if let Ok(acc_json) = serde_json::from_str::<serde_json::Value>(&acc_text) {
+                    if let Some(api_token) = acc_json.pointer("/data/token").and_then(|v| v.as_str()) {
+                        let api_url = format!("https://api.gofile.io/contents/{content_id}?wt=4fd6sg89d7s6");
+                        let c_resp = tokio::select! {
+                            _ = token.cancelled() => return Err("İptal edildi".to_string()),
+                            r = client.get(&api_url).bearer_auth(api_token).send() => r.map_err(|e| format!("Gofile içerik hatası: {e}"))?,
+                        };
+                        if let Ok(c_text) = c_resp.text().await {
+                            if let Ok(c_json) = serde_json::from_str::<serde_json::Value>(&c_text) {
+                            if let Some(children) = c_json.pointer("/data/children").and_then(|v| v.as_object()) {
+                                for child in children.values() {
+                                    if let Some(link) = child.get("link").and_then(|v| v.as_str()) {
+                                        return Ok(link.to_string());
+                                    }
+                                }
+                            }
+                        }
+                        }
+                    }
+                }
+                }
+            }
+        }
+    }
+
+    // FuckingFast landing page -> direct /dl/ URL
+    if lower.contains("fuckingfast.co/") && !lower.contains("/dl/") {
+        let resp = tokio::select! {
+            _ = token.cancelled() => return Err("İptal edildi".to_string()),
+            r = client
+                .get(&clean_url)
+                .header(ACCEPT, "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+                .header(REFERER, "https://paste.fitgirl-repacks.site/")
+                .send() => r.map_err(|e| format!("FuckingFast bağlantı hatası: {e}"))?,
+        };
+        if resp.status().as_u16() == 403 {
+            return Err("FuckingFast 403 koruması (tarayıcıda açıp indirmeyi deneyin)".to_string());
+        }
+        if !resp.status().is_success() {
+            return Err(format!("FuckingFast HTTP {}", resp.status().as_u16()));
+        }
+        let html = resp.text().await.map_err(|e| e.to_string())?;
+        if let Some(dl) = extract_substring_url(&html, "https://fuckingfast.co/dl/")
+            .or_else(|| extract_substring_url(&html, "https://dl.fuckingfast.co/dl/"))
+        {
+            return Ok(dl);
+        }
+
+        // Fallback HTMX POST endpoint (/f/<id>/go)
+        let post_path = extract_attr_value(&html, "hx-post").unwrap_or_else(|| {
+            let id = parsed
+                .path_segments()
+                .and_then(|mut s| s.next())
+                .unwrap_or("");
+            format!("/f/{id}/go")
+        });
+        if let Ok(post_url) = parsed.join(&post_path) {
+            let post_resp = tokio::select! {
+                _ = token.cancelled() => return Err("İptal edildi".to_string()),
+                r = client
+                    .post(post_url.as_str())
+                    .header("HX-Request", "true")
+                    .header(REFERER, &clean_url)
+                    .header("Origin", "https://fuckingfast.co")
+                    .send() => r.map_err(|e| format!("FuckingFast POST hatası: {e}"))?,
+            };
+            if let Some(hx_red) = post_resp
+                .headers()
+                .get("HX-Redirect")
+                .or_else(|| post_resp.headers().get("HX-Location"))
+                .and_then(|v| v.to_str().ok())
+            {
+                if let Ok(target) = parsed.join(hx_red) {
+                    return Ok(target.to_string());
+                }
+            }
+            let final_u = post_resp.url().to_string();
+            if final_u.contains("/dl/") {
+                return Ok(final_u);
+            }
+            let body = post_resp.text().await.unwrap_or_default();
+            if let Some(dl) = extract_substring_url(&body, "https://fuckingfast.co/dl/")
+                .or_else(|| extract_substring_url(&body, "https://dl.fuckingfast.co/dl/"))
+            {
+                return Ok(dl);
+            }
+        }
+        return Err("FuckingFast doğrudan indirme bağlantısı çözülemedi".to_string());
+    }
+
+    // MediaFire / Buzzheavier landing page resolution
+    if lower.contains("mediafire.com/file/") || lower.contains("buzzheavier.com/") {
+        let resp = tokio::select! {
+            _ = token.cancelled() => return Err("İptal edildi".to_string()),
+            r = client
+                .get(&clean_url)
+                .header(ACCEPT, "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+                .send() => r.map_err(|e| format!("Sayfa bağlantı hatası: {e}"))?,
+        };
+        if resp.status().is_success() {
+            if let Some(hx_red) = resp
+                .headers()
+                .get("HX-Redirect")
+                .and_then(|v| v.to_str().ok())
+            {
+                if let Ok(target) = parsed.join(hx_red) {
+                    return Ok(target.to_string());
+                }
+            }
+            let html = resp.text().await.unwrap_or_default();
+            if let Some(dl) = extract_substring_url(&html, "https://download") {
+                return Ok(dl);
+            }
+            if let Some(hx_get) = extract_attr_value(&html, "hx-get") {
+                if let Ok(target) = parsed.join(&hx_get) {
+                    return Ok(target.to_string());
+                }
+            }
+        }
+    }
+
+    Ok(clean_url)
+}
+
+fn extract_substring_url(text: &str, prefix: &str) -> Option<String> {
+    let start = text.find(prefix)?;
+    let rest = &text[start..];
+    let end = rest
+        .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>' | '\\' | '`'))
+        .unwrap_or(rest.len());
+    let candidate = &rest[..end];
+    if candidate.len() > prefix.len() {
+        Some(candidate.to_string())
+    } else {
+        None
+    }
+}
+
+fn extract_attr_value(html: &str, attr_name: &str) -> Option<String> {
+    for quote in ['"', '\''] {
+        let pattern = format!("{attr_name}={quote}");
+        if let Some(idx) = html.find(&pattern) {
+            let rest = &html[idx + pattern.len()..];
+            if let Some(end) = rest.find(quote) {
+                let val = rest[..end].trim();
+                if !val.is_empty() {
+                    return Some(val.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+struct ProbeResult {
+    final_url: String,
+    total_bytes: Option<u64>,
+    supports_ranges: bool,
+    file_name: Option<String>,
+}
+
+async fn probe_url(
+    client: &Client,
+    item: &DownloadItem,
+    token: &CancellationToken,
+) -> Result<ProbeResult, String> {
+    let mut req = client.head(&item.url);
+    if let Some(r) = &item.referrer {
+        if let Ok(v) = HeaderValue::from_str(r) {
+            req = req.header(REFERER, v);
+        }
+    }
+    if let Some(c) = &item.cookies {
+        if let Ok(v) = HeaderValue::from_str(c) {
+            req = req.header(COOKIE, v);
+        }
+    }
+
+    let head_res = tokio::select! {
+        _ = token.cancelled() => return Err("İptal edildi".to_string()),
+        r = req.send() => r,
+    };
+
+    if let Ok(resp) = head_res {
+        if resp.status().is_success() {
+            let final_url = resp.url().to_string();
+            let headers = resp.headers();
+            let total_bytes = headers
+                .get(CONTENT_LENGTH)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.parse::<u64>().ok());
+            let supports_ranges = headers
+                .get(ACCEPT_RANGES)
+                .and_then(|v| v.to_str().ok())
+                .map(|s| s.eq_ignore_ascii_case("bytes"))
+                .unwrap_or(false);
+            let file_name = parse_content_disposition(headers);
+            if total_bytes.is_some() && supports_ranges {
+                return Ok(ProbeResult {
+                    final_url,
+                    total_bytes,
+                    supports_ranges,
+                    file_name,
+                });
+            }
+        }
+    }
+
+    let mut req = client.get(&item.url).header(RANGE, "bytes=0-0");
+    if let Some(r) = &item.referrer {
+        if let Ok(v) = HeaderValue::from_str(r) {
+            req = req.header(REFERER, v);
+        }
+    }
+    if let Some(c) = &item.cookies {
+        if let Ok(v) = HeaderValue::from_str(c) {
+            req = req.header(COOKIE, v);
+        }
+    }
+
+    let resp = tokio::select! {
+        _ = token.cancelled() => return Err("İptal edildi".to_string()),
+        r = req.send() => r.map_err(|e| format!("Bağlantı hatası: {e}"))?,
+    };
+
+    if !resp.status().is_success() && resp.status().as_u16() != 206 {
+        return Err(format!("Sunucu hatası: HTTP {}", resp.status().as_u16()));
+    }
+
+    let status_code = resp.status().as_u16();
+    let final_url = resp.url().to_string();
+    let headers = resp.headers();
+    let file_name = parse_content_disposition(headers);
+
+    let total_from_range = headers
+        .get(CONTENT_RANGE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.rsplit('/').next())
+        .and_then(|s| s.parse::<u64>().ok());
+
+    let total_bytes = total_from_range.or_else(|| {
+        if status_code == 200 {
+            headers
+                .get(CONTENT_LENGTH)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.parse::<u64>().ok())
+        } else {
+            None
+        }
+    });
+
+    let supports_ranges = status_code == 206
+        || headers
+            .get(ACCEPT_RANGES)
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.eq_ignore_ascii_case("bytes"))
+            .unwrap_or(false);
+
+    Ok(ProbeResult {
+        final_url,
+        total_bytes,
+        supports_ranges,
+        file_name,
+    })
+}
+
+fn parse_content_disposition(headers: &HeaderMap) -> Option<String> {
+    let val = headers.get(CONTENT_DISPOSITION)?.to_str().ok()?;
+    for part in val.split(';') {
+        let trimmed = part.trim();
+        if let Some(rest) = trimmed.strip_prefix("filename*=") {
+            let cleaned = rest
+                .trim_start_matches("UTF-8''")
+                .trim_start_matches("utf-8''")
+                .trim_matches('"');
+            let decoded = nova_core::urlencoding_decode(cleaned);
+            if !decoded.is_empty() {
+                return Some(decoded);
+            }
+        } else if let Some(rest) = trimmed.strip_prefix("filename=") {
+            let cleaned = rest.trim_matches('"').trim_matches('\'');
+            if !cleaned.is_empty() {
+                return Some(cleaned.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn build_segments(total: u64, count: u8) -> Vec<SegmentInfo> {
+    let n = (count as u64).max(1);
+    let chunk = total / n;
+    let mut segments = Vec::with_capacity(n as usize);
+    let mut start = 0u64;
+    for i in 0..n {
+        let end = if i == n - 1 {
+            total - 1
+        } else {
+            start + chunk - 1
+        };
+        segments.push(SegmentInfo {
+            index: i as u8,
+            start,
+            end,
+            downloaded: 0,
+            speed_bps: 0.0,
+            state: SegmentState::Pending,
+        });
+        start = end + 1;
+    }
+    segments
+}
+
+fn unique_destination_path(dir: &str, file_name: &str) -> PathBuf {
+    let base_path = Path::new(dir).join(file_name);
+    if !base_path.exists() {
+        return base_path;
+    }
+    let stem = base_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("download");
+    let ext = base_path.extension().and_then(|e| e.to_str());
+    for idx in 1..1000 {
+        let candidate_name = match ext {
+            Some(e) => format!("{stem} ({idx}).{e}"),
+            None => format!("{stem} ({idx})"),
+        };
+        let candidate = Path::new(dir).join(candidate_name);
+        if !candidate.exists() {
+            return candidate;
+        }
+    }
+    base_path
+}
+
+fn segment_part_path(part_path: &Path, idx: u8) -> PathBuf {
+    let s = part_path.to_string_lossy();
+    PathBuf::from(format!("{s}.seg{idx}"))
+}
+
+fn cleanup_part_files(part_path: &Path) {
+    let _ = std::fs::remove_file(part_path);
+    for idx in 0..32u8 {
+        let seg_p = segment_part_path(part_path, idx);
+        if seg_p.exists() {
+            let _ = std::fs::remove_file(seg_p);
+        }
+    }
+}
+
+const DISK_WRITER_THREADS: usize = 4;
+
+struct DiskWriterHandle {
+    write_txs: Vec<tokio::sync::mpsc::Sender<(u64, Vec<u8>)>>,
+    recycle_tx: std::sync::Arc<crossbeam_dummy::RecycleQueue>,
+    tasks: Vec<tokio::task::JoinHandle<Result<(), String>>>,
+}
+
+mod crossbeam_dummy {
+    use std::collections::VecDeque;
+    use std::sync::Mutex;
+
+    pub struct RecycleQueue {
+        q: Mutex<VecDeque<Vec<u8>>>,
+        cap: usize,
+    }
+
+    impl RecycleQueue {
+        pub fn new(initial: usize, buf_cap: usize) -> Self {
+            let mut q = VecDeque::with_capacity(initial + 4);
+            for _ in 0..initial {
+                q.push_back(Vec::with_capacity(buf_cap));
+            }
+            Self {
+                q: Mutex::new(q),
+                cap: buf_cap,
+            }
+        }
+
+        pub fn pop(&self) -> Vec<u8> {
+            if let Ok(mut g) = self.q.lock() {
+                if let Some(mut v) = g.pop_front() {
+                    v.clear();
+                    return v;
+                }
+            }
+            Vec::with_capacity(self.cap)
+        }
+
+        pub fn push(&self, mut v: Vec<u8>) {
+            v.clear();
+            if let Ok(mut g) = self.q.lock() {
+                if g.len() < 24 {
+                    g.push_back(v);
+                }
+            }
+        }
+    }
+}
+
+fn write_positioned_all(file: &std::fs::File, offset: u64, mut buf: &[u8]) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::FileExt;
+        let mut pos = offset;
+        while !buf.is_empty() {
+            let n = file
+                .seek_write(buf, pos)
+                .map_err(|e| format!("Yazma hatası: {e}"))?;
+            if n == 0 {
+                return Err("Yazma hatası: 0 bayt yazıldı".to_string());
+            }
+            pos += n as u64;
+            buf = &buf[n..];
+        }
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        use std::os::unix::fs::FileExt;
+        file.write_all_at(buf, offset)
+            .map_err(|e| format!("Yazma hatası: {e}"))
+    }
+}
+
+impl DiskWriterHandle {
+    fn spawn(part_path: &Path, truncate: bool, total_bytes: Option<u64>) -> Result<Self, String> {
+        let mut opts = OpenOptions::new();
+        opts.create(true).write(true);
+        if truncate {
+            opts.truncate(true);
+        }
+        let f0 = opts
+            .open(part_path)
+            .map_err(|e| format!("Parça dosyası açılamadı: {e}"))?;
+        if truncate {
+            if let Some(sz) = total_bytes {
+                if sz > 0 {
+                    let _ = f0.set_len(sz);
+                }
+            }
+        }
+        drop(f0);
+
+        let recycle = Arc::new(crossbeam_dummy::RecycleQueue::new(32, WRITE_BUFFER_SIZE));
+        let mut write_txs = Vec::with_capacity(DISK_WRITER_THREADS);
+        let mut tasks = Vec::with_capacity(DISK_WRITER_THREADS);
+
+        for _ in 0..DISK_WRITER_THREADS {
+            let f = OpenOptions::new()
+                .write(true)
+                .open(part_path)
+                .map_err(|e| format!("Paralel yazıcı dosyası açılamadı: {e}"))?;
+            let (write_tx, mut write_rx) = tokio::sync::mpsc::channel::<(u64, Vec<u8>)>(64);
+            let recycle_clone = Arc::clone(&recycle);
+            let task = tokio::task::spawn_blocking(move || -> Result<(), String> {
+                while let Some((offset, chunk)) = write_rx.blocking_recv() {
+                    if !chunk.is_empty() {
+                        write_positioned_all(&f, offset, &chunk)?;
+                    }
+                    recycle_clone.push(chunk);
+                }
+                f.sync_data().ok();
+                Ok(())
+            });
+            write_txs.push(write_tx);
+            tasks.push(task);
+        }
+
+        Ok(Self {
+            write_txs,
+            recycle_tx: recycle,
+            tasks,
+        })
+    }
+
+    fn tx_for_worker(&self, worker_idx: usize) -> tokio::sync::mpsc::Sender<(u64, Vec<u8>)> {
+        self.write_txs[worker_idx % self.write_txs.len()].clone()
+    }
+
+    fn recycle_rx(&self) -> Arc<crossbeam_dummy::RecycleQueue> {
+        Arc::clone(&self.recycle_tx)
+    }
+
+    async fn finish(self) -> Result<(), String> {
+        drop(self.write_txs);
+        for task in self.tasks {
+            task.await
+                .map_err(|e| format!("Yazma görevi hatası: {e}"))??;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug)]
+struct WorkSlot {
+    start: u64,
+    end: u64,
+    cursor: u64,
+    state: SegmentState,
+}
+
+struct WorkPool {
+    slots: std::sync::Mutex<Vec<WorkSlot>>,
+}
+
+impl WorkPool {
+    fn from_segments(segments: &[SegmentInfo]) -> Self {
+        let slots = segments
+            .iter()
+            .map(|s| {
+                let cursor = s.start.saturating_add(s.downloaded);
+                let state = if cursor > s.end {
+                    SegmentState::Completed
+                } else {
+                    s.state
+                };
+                WorkSlot {
+                    start: s.start,
+                    end: s.end,
+                    cursor,
+                    state,
+                }
+            })
+            .collect();
+        Self {
+            slots: std::sync::Mutex::new(slots),
+        }
+    }
+
+    fn current_range(&self, idx: usize) -> Option<(u64, u64)> {
+        let mut g = self.slots.lock().ok()?;
+        let s = g.get_mut(idx)?;
+        if s.cursor <= s.end {
+            s.state = SegmentState::Active;
+            Some((s.cursor, s.end))
+        } else {
+            s.state = SegmentState::Completed;
+            None
+        }
+    }
+
+    fn claim_bytes(&self, idx: usize, max_bytes: u64) -> Option<(u64, u64)> {
+        let mut g = self.slots.lock().ok()?;
+        let s = g.get_mut(idx)?;
+        if s.cursor > s.end {
+            return None;
+        }
+        let avail = s.end - s.cursor + 1;
+        let take = avail.min(max_bytes);
+        let offset = s.cursor;
+        s.cursor += take;
+        if s.cursor > s.end {
+            s.state = SegmentState::Completed;
+        }
+        Some((offset, take))
+    }
+
+    fn set_state(&self, idx: usize, st: SegmentState) {
+        if let Ok(mut g) = self.slots.lock() {
+            if let Some(s) = g.get_mut(idx) {
+                s.state = st;
+            }
+        }
+    }
+
+    fn steal_next(&self, thief_idx: usize) -> Option<(u64, u64)> {
+        let mut g = self.slots.lock().ok()?;
+        let mut best_idx: Option<usize> = None;
+        let mut best_rem: u64 = 0;
+
+        for (i, s) in g.iter().enumerate() {
+            if i == thief_idx || s.state != SegmentState::Active {
+                continue;
+            }
+            if s.cursor <= s.end {
+                let rem = s.end - s.cursor + 1;
+                if rem >= 4 * 1024 * 1024 && rem > best_rem {
+                    best_rem = rem;
+                    best_idx = Some(i);
+                }
+            }
+        }
+
+        let v_idx = best_idx?;
+        let mid = g[v_idx].cursor + best_rem / 2;
+        let old_end = g[v_idx].end;
+        g[v_idx].end = mid - 1;
+
+        g[thief_idx] = WorkSlot {
+            start: mid,
+            end: old_end,
+            cursor: mid,
+            state: SegmentState::Active,
+        };
+        Some((mid, old_end))
+    }
+
+    fn sync_to_segments(&self, segments: &mut [SegmentInfo], speeds: &[f64]) {
+        if let Ok(g) = self.slots.lock() {
+            for (idx, seg) in segments.iter_mut().enumerate() {
+                if let Some(slot) = g.get(idx) {
+                    seg.start = slot.start;
+                    seg.end = slot.end;
+                    seg.downloaded = slot.cursor.saturating_sub(slot.start);
+                    seg.state = slot.state;
+                }
+                if let Some(spd) = speeds.get(idx) {
+                    seg.speed_bps = *spd;
+                }
+            }
+        }
+    }
+}
+
+async fn flush_seg_blocking(
+    file: &Arc<std::sync::Mutex<std::fs::File>>,
+    buffer: &mut Vec<u8>,
+    counter: &Arc<AtomicU64>,
+) -> Result<(), String> {
+    if buffer.is_empty() {
+        return Ok(());
+    }
+    let len = buffer.len() as u64;
+    let to_write = std::mem::replace(buffer, Vec::with_capacity(WRITE_BUFFER_SIZE));
+    let f_arc = Arc::clone(file);
+    let returned = tokio::task::spawn_blocking(move || -> Result<Vec<u8>, String> {
+        let mut f = f_arc.lock().map_err(|e| format!("Dosya kilidi hatası: {e}"))?;
+        f.write_all(&to_write)
+            .map_err(|e| format!("Yazma hatası: {e}"))?;
+        drop(f);
+        let mut recycled = to_write;
+        recycled.clear();
+        Ok(recycled)
+    })
+    .await
+    .map_err(|e| format!("Yazma görevi hatası: {e}"))??;
+    *buffer = returned;
+    counter.fetch_add(len, Ordering::Relaxed);
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_work_stealing_worker(
+    worker_idx: usize,
+    client: Client,
+    tls_connector: Option<Arc<tokio_native_tls::TlsConnector>>,
+    dns_cache: Arc<tokio::sync::Mutex<HashMap<(String, u16), Vec<std::net::SocketAddr>>>>,
+    user_agent: String,
+    url: String,
+    referrer: Option<String>,
+    cookies: Option<String>,
+    pool: Arc<WorkPool>,
+    total_ctr: Arc<AtomicU64>,
+    seg_ctr: Arc<AtomicU64>,
+    write_tx: tokio::sync::mpsc::Sender<(u64, Vec<u8>)>,
+    recycle: Arc<crossbeam_dummy::RecycleQueue>,
+    token: CancellationToken,
+    max_retries: u8,
+    per_seg_limit_bps: u64,
+) -> Result<(), String> {
+    let ramp_delay_ms = match worker_idx {
+        0..=7 => 0,
+        8..=15 => 150,
+        16..=23 => 350,
+        _ => 600,
+    };
+    if ramp_delay_ms > 0 {
+        tokio::select! {
+            _ = token.cancelled() => return Ok(()),
+            _ = tokio::time::sleep(Duration::from_millis(ramp_delay_ms)) => {}
+        }
+    }
+    let mut force_reqwest = tls_connector.is_none();
+    let mut warm_conn: Option<(String, FastStream)> = None;
+
+    loop {
+        let Some((_cur_start, _cur_end)) = pool.current_range(worker_idx).or_else(|| pool.steal_next(worker_idx)) else {
+            pool.set_state(worker_idx, SegmentState::Completed);
+            return Ok(());
+        };
+
+        let mut attempt = 0u8;
+        loop {
+            if token.is_cancelled() {
+                return Ok(());
+            }
+            let Some((start_pos, target_end)) = pool.current_range(worker_idx) else {
+                break;
+            };
+
+            let res = if !force_reqwest {
+                if let Some(ref tls) = tls_connector {
+                    download_range_fast(
+                        worker_idx,
+                        tls,
+                        &dns_cache,
+                        &mut warm_conn,
+                        &user_agent,
+                        &url,
+                        &referrer,
+                        &cookies,
+                        start_pos,
+                        target_end,
+                        &pool,
+                        &total_ctr,
+                        &seg_ctr,
+                        &write_tx,
+                        &recycle,
+                        &token,
+                        per_seg_limit_bps,
+                    )
+                    .await
+                } else {
+                    Err("FALLBACK_REQWEST".to_string())
+                }
+            } else {
+                download_range_segment_reqwest(
+                    worker_idx,
+                    &client,
+                    &url,
+                    &referrer,
+                    &cookies,
+                    start_pos,
+                    target_end,
+                    &pool,
+                    &total_ctr,
+                    &seg_ctr,
+                    &write_tx,
+                    &recycle,
+                    &token,
+                    per_seg_limit_bps,
+                )
+                .await
+            };
+
+            match res {
+                Ok(()) => break,
+                Err(err) => {
+                    if err == "FALLBACK_REQWEST" {
+                        force_reqwest = true;
+                        continue;
+                    }
+                    if token.is_cancelled() || attempt >= max_retries {
+                        pool.set_state(worker_idx, SegmentState::Failed);
+                        return Err(err);
+                    }
+                    attempt += 1;
+                    let backoff_ms = 400u64 * (1u64 << (attempt - 1).min(4));
+                    tokio::select! {
+                        _ = token.cancelled() => return Ok(()),
+                        _ = tokio::time::sleep(Duration::from_millis(backoff_ms)) => {}
+                    }
+                }
+            }
+        }
+    }
+}
+
+enum FastStream {
+    Plain(tokio::net::TcpStream),
+    Tls(tokio_native_tls::TlsStream<tokio::net::TcpStream>),
+}
+
+impl FastStream {
+    async fn read_buf(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            FastStream::Plain(s) => s.read(buf).await,
+            FastStream::Tls(s) => s.read(buf).await,
+        }
+    }
+
+    async fn write_all_bytes(&mut self, buf: &[u8]) -> std::io::Result<()> {
+        match self {
+            FastStream::Plain(s) => {
+                s.write_all(buf).await?;
+                s.flush().await
+            }
+            FastStream::Tls(s) => {
+                s.write_all(buf).await?;
+                s.flush().await
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn download_range_fast(
+    worker_idx: usize,
+    tls_connector: &tokio_native_tls::TlsConnector,
+    dns_cache: &tokio::sync::Mutex<HashMap<(String, u16), Vec<std::net::SocketAddr>>>,
+    warm_conn: &mut Option<(String, FastStream)>,
+    user_agent: &str,
+    url: &str,
+    referrer: &Option<String>,
+    cookies: &Option<String>,
+    start_pos: u64,
+    target_end: u64,
+    pool: &WorkPool,
+    total_ctr: &Arc<AtomicU64>,
+    seg_ctr: &Arc<AtomicU64>,
+    write_tx: &tokio::sync::mpsc::Sender<(u64, Vec<u8>)>,
+    recycle: &Arc<crossbeam_dummy::RecycleQueue>,
+    token: &CancellationToken,
+    per_seg_limit_bps: u64,
+) -> Result<(), String> {
+    if start_pos > target_end {
+        return Ok(());
+    }
+
+    let mut current_url = url.to_string();
+    let mut stream_opt: Option<(String, FastStream)> = None;
+    let mut initial_body: Vec<u8> = Vec::new();
+    let mut server_keep_alive = false;
+    let mut expected_body_len: Option<u64> = None;
+
+    for _hop in 0..6 {
+        let parsed = url::Url::parse(&current_url).map_err(|_| "FALLBACK_REQWEST".to_string())?;
+        let scheme = parsed.scheme();
+        if scheme != "http" && scheme != "https" {
+            return Err("FALLBACK_REQWEST".to_string());
+        }
+        let host = parsed.host_str().ok_or_else(|| "FALLBACK_REQWEST".to_string())?;
+        let port = parsed
+            .port_or_known_default()
+            .unwrap_or(if scheme == "https" { 443 } else { 80 });
+
+        let conn_key = format!("{scheme}://{host}:{port}");
+        let mut reused_warm = false;
+        let mut fstream = if let Some((wk, ws)) = warm_conn.take() {
+            if wk == conn_key {
+                reused_warm = true;
+                ws
+            } else {
+                drop(ws);
+                open_fast_stream(worker_idx, scheme, host, port, tls_connector, dns_cache, token).await?
+            }
+        } else {
+            open_fast_stream(worker_idx, scheme, host, port, tls_connector, dns_cache, token).await?
+        };
+
+        let path_q = match parsed.query() {
+            Some(q) => format!("{}?{}", parsed.path(), q),
+            None => parsed.path().to_string(),
+        };
+        let host_hdr = match parsed.port() {
+            Some(p) => format!("{host}:{p}"),
+            None => host.to_string(),
+        };
+
+        let mut req_str = format!(
+            "GET {path_q} HTTP/1.1\r\nHost: {host_hdr}\r\nUser-Agent: {user_agent}\r\nAccept: */*\r\nAccept-Encoding: identity\r\nRange: bytes={start_pos}-{target_end}\r\nConnection: keep-alive\r\n"
+        );
+        if let Some(r) = referrer {
+            if !r.trim().is_empty() {
+                req_str.push_str(&format!("Referer: {}\r\n", r.trim()));
+            }
+        }
+        if let Some(c) = cookies {
+            if !c.trim().is_empty() {
+                req_str.push_str(&format!("Cookie: {}\r\n", c.trim()));
+            }
+        }
+        req_str.push_str("\r\n");
+
+        if fstream.write_all_bytes(req_str.as_bytes()).await.is_err() {
+            if reused_warm {
+                fstream = open_fast_stream(worker_idx, scheme, host, port, tls_connector, dns_cache, token).await?;
+                fstream
+                    .write_all_bytes(req_str.as_bytes())
+                    .await
+                    .map_err(|e| format!("Parça {worker_idx} istek hatası: {e}"))?;
+                reused_warm = false;
+            } else {
+                return Err(format!("Parça {worker_idx} istek gönderilemedi"));
+            }
+        }
+
+        let mut hdr_buf = Vec::with_capacity(8192);
+        let mut tmp = [0u8; 4096];
+        let hdr_end = loop {
+            let n = tokio::select! {
+                _ = token.cancelled() => return Ok(()),
+                res = fstream.read_buf(&mut tmp) => {
+                    match res {
+                        Ok(n) => n,
+                        Err(e) => {
+                            if reused_warm && hdr_buf.is_empty() {
+                                fstream = open_fast_stream(worker_idx, scheme, host, port, tls_connector, dns_cache, token).await?;
+                                fstream
+                                    .write_all_bytes(req_str.as_bytes())
+                                    .await
+                                    .map_err(|e2| format!("Parça {worker_idx} istek hatası: {e2}"))?;
+                                reused_warm = false;
+                                continue;
+                            }
+                            return Err(format!("Parça {worker_idx} başlık hatası: {e}"));
+                        }
+                    }
+                }
+            };
+            if n == 0 {
+                if reused_warm && hdr_buf.is_empty() {
+                    fstream = open_fast_stream(worker_idx, scheme, host, port, tls_connector, dns_cache, token).await?;
+                    fstream
+                        .write_all_bytes(req_str.as_bytes())
+                        .await
+                        .map_err(|e| format!("Parça {worker_idx} istek hatası: {e}"))?;
+                    reused_warm = false;
+                    continue;
+                }
+                return Err(format!("Parça {worker_idx} boş yanıt"));
+            }
+            hdr_buf.extend_from_slice(&tmp[..n]);
+            if let Some(pos) = hdr_buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos;
+            }
+            if hdr_buf.len() > 32 * 1024 {
+                return Err("FALLBACK_REQWEST".to_string());
+            }
+        };
+
+        let hdr_text = String::from_utf8_lossy(&hdr_buf[..hdr_end]);
+        let mut lines = hdr_text.lines();
+        let status_line = lines.next().unwrap_or("");
+        let status_code: u16 = status_line
+            .split_whitespace()
+            .nth(1)
+            .and_then(|s| s.parse::<u16>().ok())
+            .unwrap_or(0);
+
+        let mut location: Option<String> = None;
+        let mut is_chunked = false;
+        let mut conn_close = false;
+        let mut resp_len: Option<u64> = None;
+        for line in lines {
+            if let Some((k, v)) = line.split_once(':') {
+                let kl = k.trim().to_ascii_lowercase();
+                let vt = v.trim();
+                if kl == "location" {
+                    location = Some(vt.to_string());
+                } else if kl == "transfer-encoding" && vt.to_ascii_lowercase().contains("chunked") {
+                    is_chunked = true;
+                } else if kl == "connection" && vt.to_ascii_lowercase().contains("close") {
+                    conn_close = true;
+                } else if kl == "content-length" {
+                    resp_len = vt.parse::<u64>().ok();
+                }
+            }
+        }
+
+        if matches!(status_code, 301 | 302 | 303 | 307 | 308) {
+            if let Some(loc) = location {
+                if let Ok(joined) = parsed.join(&loc) {
+                    current_url = joined.to_string();
+                    continue;
+                }
+            }
+            return Err("FALLBACK_REQWEST".to_string());
+        }
+
+        if is_chunked || (status_code == 200 && start_pos > 0) {
+            return Err("FALLBACK_REQWEST".to_string());
+        }
+        if status_code != 206 && status_code != 200 {
+            return Err(format!("Parça {worker_idx} HTTP {status_code}"));
+        }
+
+        if hdr_buf.len() > hdr_end + 4 {
+            initial_body.extend_from_slice(&hdr_buf[hdr_end + 4..]);
+        }
+        server_keep_alive = !conn_close && resp_len.is_some();
+        expected_body_len = resp_len;
+        stream_opt = Some((conn_key, fstream));
+        break;
+    }
+
+    let (conn_key, mut fstream) = stream_opt.ok_or_else(|| "FALLBACK_REQWEST".to_string())?;
+    let mut bytes_read_from_resp = initial_body.len() as u64;
+    let mut buffer = recycle.pop();
+    let mut buf_offset = start_pos;
+
+    if !initial_body.is_empty() {
+        if let Some((offset, take)) = pool.claim_bytes(worker_idx, initial_body.len() as u64) {
+            if take > 0 {
+                buf_offset = offset;
+                buffer.extend_from_slice(&initial_body[..take as usize]);
+                total_ctr.fetch_add(take, Ordering::Relaxed);
+                seg_ctr.fetch_add(take, Ordering::Relaxed);
+                if buffer.len() >= WRITE_BUFFER_SIZE {
+                    let to_send = std::mem::replace(&mut buffer, recycle.pop());
+                    write_tx
+                        .send((buf_offset, to_send))
+                        .await
+                        .map_err(|_| "Disk yazıcı kanalı kapandı".to_string())?;
+                    buf_offset = offset + take;
+                }
+            }
+        }
+    }
+
+    let mut read_buf = vec![0u8; 2 * 1024 * 1024];
+    let mut throttle_start = Instant::now();
+    let mut throttle_bytes = 0u64;
+
+    loop {
+        if pool.current_range(worker_idx).is_none() {
+            break;
+        }
+        let n = tokio::select! {
+            _ = token.cancelled() => {
+                if !buffer.is_empty() {
+                    let to_send = std::mem::take(&mut buffer);
+                    let _ = write_tx.send((buf_offset, to_send)).await;
+                }
+                return Ok(());
+            }
+            res = fstream.read_buf(&mut read_buf) => {
+                res.map_err(|e| format!("Parça {worker_idx} akış hatası: {e}"))?
+            }
+        };
+        if n == 0 {
+            if !buffer.is_empty() {
+                let to_send = std::mem::take(&mut buffer);
+                write_tx
+                    .send((buf_offset, to_send))
+                    .await
+                    .map_err(|_| "Disk yazıcı kanalı kapandı".to_string())?;
+            }
+            if pool.current_range(worker_idx).is_some() {
+                return Err(format!("Parça {worker_idx} erken kapandı"));
+            }
+            return Ok(());
+        }
+        bytes_read_from_resp += n as u64;
+
+        let Some((offset, take)) = pool.claim_bytes(worker_idx, n as u64) else {
+            break;
+        };
+        if take == 0 {
+            break;
+        }
+        if buffer.is_empty() {
+            buf_offset = offset;
+        }
+        buffer.extend_from_slice(&read_buf[..take as usize]);
+        total_ctr.fetch_add(take, Ordering::Relaxed);
+        seg_ctr.fetch_add(take, Ordering::Relaxed);
+        throttle_bytes += take;
+
+        if buffer.len() >= WRITE_BUFFER_SIZE {
+            let to_send = std::mem::replace(&mut buffer, recycle.pop());
+            write_tx
+                .send((buf_offset, to_send))
+                .await
+                .map_err(|_| "Disk yazıcı kanalı kapandı".to_string())?;
+            buf_offset = offset + take;
+        }
+
+        if per_seg_limit_bps > 0 {
+            let expected_secs = throttle_bytes as f64 / per_seg_limit_bps as f64;
+            let elapsed_secs = throttle_start.elapsed().as_secs_f64();
+            if expected_secs > elapsed_secs {
+                let sleep_dur = Duration::from_secs_f64(expected_secs - elapsed_secs);
+                tokio::select! {
+                    _ = token.cancelled() => {
+                        if !buffer.is_empty() {
+                            let to_send = std::mem::take(&mut buffer);
+                            let _ = write_tx.send((buf_offset, to_send)).await;
+                        }
+                        return Ok(());
+                    }
+                    _ = tokio::time::sleep(sleep_dur) => {}
+                }
+            }
+            if throttle_start.elapsed() > Duration::from_secs(2) {
+                throttle_start = Instant::now();
+                throttle_bytes = 0;
+            }
+        }
+    }
+
+    if !buffer.is_empty() {
+        let to_send = std::mem::take(&mut buffer);
+        write_tx
+            .send((buf_offset, to_send))
+            .await
+            .map_err(|_| "Disk yazıcı kanalı kapandı".to_string())?;
+    }
+    if server_keep_alive {
+        if let Some(exp) = expected_body_len {
+            if bytes_read_from_resp == exp {
+                *warm_conn = Some((conn_key, fstream));
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn open_fast_stream(
+    worker_idx: usize,
+    scheme: &str,
+    host: &str,
+    port: u16,
+    tls_connector: &tokio_native_tls::TlsConnector,
+    dns_cache: &tokio::sync::Mutex<HashMap<(String, u16), Vec<std::net::SocketAddr>>>,
+    token: &CancellationToken,
+) -> Result<FastStream, String> {
+    let addr = {
+        let cached = dns_cache.lock().await.get(&(host.to_string(), port)).cloned();
+        if let Some(list) = cached {
+            list[worker_idx % list.len()]
+        } else {
+            let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host, port))
+                .await
+                .map_err(|e| format!("Parça {worker_idx} DNS hatası: {e}"))?
+                .collect();
+            let mut v4: Vec<std::net::SocketAddr> = addrs.iter().filter(|a| a.is_ipv4()).copied().collect();
+            if v4.is_empty() {
+                v4 = addrs;
+            }
+            if v4.is_empty() {
+                return Err(format!("Parça {worker_idx} DNS boş"));
+            }
+            let picked = v4[worker_idx % v4.len()];
+            dns_cache
+                .lock()
+                .await
+                .insert((host.to_string(), port), v4);
+            picked
+        }
+    };
+
+    let sock = if addr.is_ipv6() {
+        tokio::net::TcpSocket::new_v6()
+    } else {
+        tokio::net::TcpSocket::new_v4()
+    }
+    .map_err(|e| format!("Parça {worker_idx} soket hatası: {e}"))?;
+
+    let _ = sock.set_recv_buffer_size(16 * 1024 * 1024);
+    let _ = sock.set_send_buffer_size(256 * 1024);
+    let _ = sock.set_nodelay(true);
+
+    let tcp = tokio::select! {
+        _ = token.cancelled() => return Err("İptal edildi".to_string()),
+        res = tokio::time::timeout(Duration::from_secs(20), sock.connect(addr)) => {
+            match res {
+                Ok(Ok(s)) => s,
+                Ok(Err(e)) => return Err(format!("Parça {worker_idx} TCP bağlantı hatası: {e}")),
+                Err(_) => return Err(format!("Parça {worker_idx} bağlantı zaman aşımı")),
+            }
+        }
+    };
+
+    if scheme == "https" {
+        let tls_s = tokio::select! {
+            _ = token.cancelled() => return Err("İptal edildi".to_string()),
+            res = tokio::time::timeout(Duration::from_secs(20), tls_connector.connect(host, tcp)) => {
+                match res {
+                    Ok(Ok(s)) => s,
+                    Ok(Err(_)) => return Err("FALLBACK_REQWEST".to_string()),
+                    Err(_) => return Err(format!("Parça {worker_idx} TLS zaman aşımı")),
+                }
+            }
+        };
+        Ok(FastStream::Tls(tls_s))
+    } else {
+        Ok(FastStream::Plain(tcp))
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn download_range_segment_reqwest(
+    worker_idx: usize,
+    client: &Client,
+    url: &str,
+    referrer: &Option<String>,
+    cookies: &Option<String>,
+    start_pos: u64,
+    target_end: u64,
+    pool: &WorkPool,
+    total_ctr: &Arc<AtomicU64>,
+    seg_ctr: &Arc<AtomicU64>,
+    write_tx: &tokio::sync::mpsc::Sender<(u64, Vec<u8>)>,
+    recycle: &Arc<crossbeam_dummy::RecycleQueue>,
+    token: &CancellationToken,
+    per_seg_limit_bps: u64,
+) -> Result<(), String> {
+    if start_pos > target_end {
+        return Ok(());
+    }
+
+    let range_header = format!("bytes={start_pos}-{target_end}");
+    let mut req = client.get(url).header(RANGE, range_header);
+    if let Some(r) = referrer {
+        if let Ok(v) = HeaderValue::from_str(r) {
+            req = req.header(REFERER, v);
+        }
+    }
+    if let Some(c) = cookies {
+        if let Ok(v) = HeaderValue::from_str(c) {
+            req = req.header(COOKIE, v);
+        }
+    }
+
+    let resp = tokio::select! {
+        _ = token.cancelled() => return Ok(()),
+        r = req.send() => r.map_err(|e| format!("Parça {worker_idx} bağlantı hatası: {e}"))?,
+    };
+
+    if !resp.status().is_success() && resp.status().as_u16() != 206 {
+        return Err(format!("Parça {worker_idx} HTTP {}", resp.status().as_u16()));
+    }
+
+    let mut stream = resp.bytes_stream();
+    let mut buffer = recycle.pop();
+    let mut buf_offset = start_pos;
+    let mut throttle_start = Instant::now();
+    let mut throttle_bytes = 0u64;
+
+    loop {
+        if pool.current_range(worker_idx).is_none() {
+            break;
+        }
+        let next_chunk = tokio::select! {
+            _ = token.cancelled() => {
+                if !buffer.is_empty() {
+                    let to_send = std::mem::take(&mut buffer);
+                    let _ = write_tx.send((buf_offset, to_send)).await;
+                }
+                return Ok(());
+            }
+            item = stream.next() => item,
+        };
+
+        match next_chunk {
+            Some(Ok(bytes)) => {
+                let Some((offset, take)) = pool.claim_bytes(worker_idx, bytes.len() as u64) else {
+                    break;
+                };
+                if take == 0 {
+                    break;
+                }
+                if buffer.is_empty() {
+                    buf_offset = offset;
+                }
+                buffer.extend_from_slice(&bytes[..take as usize]);
+                total_ctr.fetch_add(take, Ordering::Relaxed);
+                seg_ctr.fetch_add(take, Ordering::Relaxed);
+                throttle_bytes += take;
+
+                if buffer.len() >= WRITE_BUFFER_SIZE {
+                    let to_send = std::mem::replace(&mut buffer, recycle.pop());
+                    write_tx
+                        .send((buf_offset, to_send))
+                        .await
+                        .map_err(|_| "Disk yazıcı kanalı kapandı".to_string())?;
+                    buf_offset = offset + take;
+                }
+
+                if per_seg_limit_bps > 0 {
+                    let expected_secs = throttle_bytes as f64 / per_seg_limit_bps as f64;
+                    let elapsed_secs = throttle_start.elapsed().as_secs_f64();
+                    if expected_secs > elapsed_secs {
+                        let sleep_dur = Duration::from_secs_f64(expected_secs - elapsed_secs);
+                        tokio::select! {
+                            _ = token.cancelled() => {
+                                if !buffer.is_empty() {
+                                    let to_send = std::mem::take(&mut buffer);
+                                    let _ = write_tx.send((buf_offset, to_send)).await;
+                                }
+                                return Ok(());
+                            }
+                            _ = tokio::time::sleep(sleep_dur) => {}
+                        }
+                    }
+                    if throttle_start.elapsed() > Duration::from_secs(2) {
+                        throttle_start = Instant::now();
+                        throttle_bytes = 0;
+                    }
+                }
+            }
+            Some(Err(e)) => {
+                if !buffer.is_empty() {
+                    let to_send = std::mem::take(&mut buffer);
+                    let _ = write_tx.send((buf_offset, to_send)).await;
+                }
+                return Err(format!("Parça {worker_idx} akış hatası: {e}"));
+            }
+            None => break,
+        }
+    }
+
+    if !buffer.is_empty() {
+        let to_send = std::mem::take(&mut buffer);
+        write_tx
+            .send((buf_offset, to_send))
+            .await
+            .map_err(|_| "Disk yazıcı kanalı kapandı".to_string())?;
+    }
+    Ok(())
+}
+
+async fn download_single_stream(
+    client: Client,
+    url: String,
+    referrer: Option<String>,
+    cookies: Option<String>,
+    file: Arc<std::sync::Mutex<std::fs::File>>,
+    counter: Arc<AtomicU64>,
+    state: Arc<std::sync::Mutex<SegmentState>>,
+    token: CancellationToken,
+    limit_bps: u64,
+) -> Result<(), String> {
+    if let Ok(mut g) = state.lock() {
+        *g = SegmentState::Active;
+    }
+    counter.store(0, Ordering::Relaxed);
+
+    let mut req = client.get(&url);
+    if let Some(r) = &referrer {
+        if let Ok(v) = HeaderValue::from_str(r) {
+            req = req.header(REFERER, v);
+        }
+    }
+    if let Some(c) = &cookies {
+        if let Ok(v) = HeaderValue::from_str(c) {
+            req = req.header(COOKIE, v);
+        }
+    }
+
+    let resp = tokio::select! {
+        _ = token.cancelled() => return Ok(()),
+        r = req.send() => r.map_err(|e| format!("Bağlantı hatası: {e}"))?,
+    };
+
+    if !resp.status().is_success() {
+        if let Ok(mut g) = state.lock() {
+            *g = SegmentState::Failed;
+        }
+        return Err(format!("HTTP {}", resp.status().as_u16()));
+    }
+
+    let mut stream = resp.bytes_stream();
+    let mut buffer = Vec::with_capacity(WRITE_BUFFER_SIZE);
+    let mut throttle_start = Instant::now();
+    let mut throttle_bytes = 0u64;
+
+    loop {
+        let next_chunk = tokio::select! {
+            _ = token.cancelled() => {
+                flush_seg_blocking(&file, &mut buffer, &counter).await?;
+                return Ok(());
+            }
+            item = stream.next() => item,
+        };
+
+        match next_chunk {
+            Some(Ok(bytes)) => {
+                buffer.extend_from_slice(&bytes);
+                throttle_bytes += bytes.len() as u64;
+                if buffer.len() >= WRITE_BUFFER_SIZE {
+                    flush_seg_blocking(&file, &mut buffer, &counter).await?;
+                }
+                if limit_bps > 0 {
+                    let expected_secs = throttle_bytes as f64 / limit_bps as f64;
+                    let elapsed_secs = throttle_start.elapsed().as_secs_f64();
+                    if expected_secs > elapsed_secs {
+                        tokio::time::sleep(Duration::from_secs_f64(expected_secs - elapsed_secs)).await;
+                    }
+                    if throttle_start.elapsed() > Duration::from_secs(2) {
+                        throttle_start = Instant::now();
+                        throttle_bytes = 0;
+                    }
+                }
+            }
+            Some(Err(e)) => {
+                flush_seg_blocking(&file, &mut buffer, &counter).await?;
+                if let Ok(mut g) = state.lock() {
+                    *g = SegmentState::Failed;
+                }
+                return Err(format!("Akış hatası: {e}"));
+            }
+            None => {
+                flush_seg_blocking(&file, &mut buffer, &counter).await?;
+                break;
+            }
+        }
+    }
+
+    if let Ok(mut g) = state.lock() {
+        *g = SegmentState::Completed;
+    }
+    Ok(())
+}
+
+
+async fn download_hls_playlist(
+    mgr: Arc<DownloadManager>,
+    id: &str,
+    client: &Client,
+    item: &mut DownloadItem,
+    m3u8_url: &str,
+    token: &CancellationToken,
+) -> Result<(), String> {
+    let mut playlist_url = m3u8_url.to_string();
+    let mut text = client
+        .get(&playlist_url)
+        .send()
+        .await
+        .map_err(|e| format!("HLS bağlantı hatası: {e}"))?
+        .text()
+        .await
+        .map_err(|e| format!("HLS okuma hatası: {e}"))?;
+
+    // If master playlist, pick highest bandwidth variant
+    if text.contains("#EXT-X-STREAM-INF") {
+        let base = url::Url::parse(&playlist_url).map_err(|e| format!("URL hatası: {e}"))?;
+        let mut best_bw: u64 = 0;
+        let mut best_uri: Option<String> = None;
+        let mut next_bw: u64 = 0;
+        for line in text.lines().map(str::trim) {
+            if line.starts_with("#EXT-X-STREAM-INF") {
+                next_bw = line
+                    .split(',')
+                    .find_map(|p| p.trim().strip_prefix("BANDWIDTH="))
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .unwrap_or(1);
+            } else if !line.is_empty() && !line.starts_with('#') {
+                if next_bw >= best_bw {
+                    best_bw = next_bw;
+                    if let Ok(joined) = base.join(line) {
+                        best_uri = Some(joined.to_string());
+                    }
+                }
+                next_bw = 0;
+            }
+        }
+        if let Some(u) = best_uri {
+            playlist_url = u;
+            text = client
+                .get(&playlist_url)
+                .send()
+                .await
+                .map_err(|e| format!("HLS alt akış hatası: {e}"))?
+                .text()
+                .await
+                .map_err(|e| format!("HLS alt akış okuma hatası: {e}"))?;
+        }
+    }
+
+    let base = url::Url::parse(&playlist_url).map_err(|e| format!("HLS URL hatası: {e}"))?;
+    let seg_urls: Vec<String> = text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .filter_map(|l| base.join(l).ok().map(|u| u.to_string()))
+        .collect();
+
+    if seg_urls.is_empty() {
+        return Err("HLS listesinde medya parçası bulunamadı".to_string());
+    }
+
+    if item.file_name.ends_with(".m3u8") || !item.file_name.contains('.') {
+        let stem = item.file_name.trim_end_matches(".m3u8");
+        item.file_name = sanitize_filename(&format!("{stem}.ts"));
+    }
+    item.status = DownloadStatus::Downloading;
+    {
+        let mut guard = mgr.items.write().await;
+        if let Some(target) = guard.iter_mut().find(|i| i.id == id) {
+            *target = item.clone();
+            let _ = mgr.store.upsert_download(target);
+        }
+    }
+
+    let _ = std::fs::create_dir_all(&item.destination_dir);
+    let part_path = item.part_path();
+    let mut out_file = OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(&part_path)
+        .map_err(|e| format!("HLS dosya hatası: {e}"))?;
+
+    let total_segs = seg_urls.len();
+    let mut done_segs = 0usize;
+    let mut downloaded_total = 0u64;
+    let started = Instant::now();
+
+    for chunk in seg_urls.chunks(8) {
+        if token.is_cancelled() {
+            return Ok(());
+        }
+        let mut handles = Vec::with_capacity(chunk.len());
+        for seg_u in chunk {
+            let c = client.clone();
+            let u = seg_u.clone();
+            let tok = token.clone();
+            handles.push(tokio::spawn(async move {
+                tokio::select! {
+                    _ = tok.cancelled() => Err("İptal edildi".to_string()),
+                    res = c.get(&u).send() => {
+                        let resp = res.map_err(|e| format!("HLS parça hatası: {e}"))?;
+                        if !resp.status().is_success() {
+                            return Err(format!("HLS HTTP {}", resp.status().as_u16()));
+                        }
+                        resp.bytes().await.map_err(|e| format!("HLS bayt hatası: {e}"))
+                    }
+                }
+            }));
+        }
+        for h in handles {
+            let bytes = h.await.map_err(|e| format!("HLS görev hatası: {e}"))??;
+            out_file.write_all(&bytes).map_err(|e| format!("HLS yazma hatası: {e}"))?;
+            downloaded_total += bytes.len() as u64;
+        }
+        done_segs += chunk.len();
+        let elapsed = started.elapsed().as_secs_f64().max(0.1);
+        let speed = downloaded_total as f64 / elapsed;
+        let mut guard = mgr.items.write().await;
+        if let Some(target) = guard.iter_mut().find(|i| i.id == id) {
+            target.downloaded_bytes = downloaded_total;
+            target.speed_bps = speed;
+            target.total_bytes = Some((downloaded_total as f64 * (total_segs as f64 / done_segs.max(1) as f64)).max(downloaded_total as f64) as u64);
+        }
+    }
+    out_file.flush().map_err(|e| format!("HLS flush hatası: {e}"))?;
+    drop(out_file);
+
+    let final_dest = unique_destination_path(&item.destination_dir, &item.file_name);
+    std::fs::rename(&part_path, &final_dest).map_err(|e| format!("HLS yeniden adlandırma hatası: {e}"))?;
+
+    let mut guard = mgr.items.write().await;
+    if let Some(target) = guard.iter_mut().find(|i| i.id == id) {
+        if let Some(name) = final_dest.file_name().and_then(|n| n.to_str()) {
+            target.file_name = name.to_string();
+        }
+        target.downloaded_bytes = downloaded_total;
+        target.total_bytes = Some(downloaded_total);
+        target.status = DownloadStatus::Completed;
+        target.speed_bps = 0.0;
+        target.eta_seconds = None;
+        target.completed_at = Some(Utc::now());
+        let _ = mgr.store.upsert_download(target);
+    }
+    Ok(())
+}

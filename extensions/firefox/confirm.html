@@ -1,0 +1,265 @@
+<!DOCTYPE html>
+<html lang="tr">
+<head>
+  <meta charset="UTF-8" />
+  <title>NOVA - Dosya İndirme Bilgisi</title>
+  <style>
+    :root {
+      --bg-canvas: #16161b;
+      --bg-card: #1e1e26;
+      --bg-input: #141419;
+      --bg-btn: #22222b;
+      --border: #2e2e3a;
+      --border-hover: #444458;
+      --cyan: #56ccf2;
+      --indigo: #7c7cf5;
+      --purple: #a855f7;
+      --green: #22c55e;
+      --text: #eaeaf0;
+      --muted: #9494a6;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 16px 18px;
+      background: var(--bg-canvas);
+      color: var(--text);
+      font-family: 'Segoe UI', system-ui, -apple-system, sans-serif;
+      font-size: 12.5px;
+      user-select: none;
+    }
+    .header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding-bottom: 12px;
+      margin-bottom: 14px;
+      border-bottom: 1px solid var(--border);
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+    .brand img {
+      width: 26px;
+      height: 26px;
+      border-radius: 6px;
+    }
+    .title {
+      font-size: 14px;
+      font-weight: 600;
+      letter-spacing: 0.1px;
+    }
+    .subtitle {
+      font-size: 10.5px;
+      color: var(--muted);
+      font-weight: 500;
+    }
+    .size-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      color: var(--text);
+      padding: 5px 11px;
+      border-radius: 8px;
+      font-weight: 600;
+      font-size: 11.5px;
+    }
+    .size-pill::before {
+      content: "";
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: var(--green);
+      display: inline-block;
+    }
+    .card {
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 14px;
+      margin-bottom: 12px;
+    }
+    .field {
+      display: grid;
+      grid-template-columns: 94px 1fr;
+      align-items: center;
+      gap: 10px;
+      margin-bottom: 10px;
+    }
+    .field:last-child { margin-bottom: 0; }
+    label {
+      color: var(--muted);
+      font-weight: 500;
+      font-size: 11.5px;
+    }
+    input[type="text"], select {
+      width: 100%;
+      padding: 8px 11px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--bg-input);
+      color: var(--text);
+      font-size: 12px;
+      outline: none;
+      transition: border-color 0.15s ease;
+    }
+    input[type="text"]:focus, select:focus {
+      border-color: var(--indigo);
+    }
+    input[readonly] {
+      color: var(--muted);
+    }
+    .inline-row {
+      display: flex;
+      gap: 8px;
+      align-items: center;
+    }
+    .browse-btn {
+      padding: 8px 12px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--bg-btn);
+      color: var(--text);
+      font-size: 11.5px;
+      font-weight: 600;
+      cursor: pointer;
+      white-space: nowrap;
+      transition: border-color 0.15s ease, background 0.15s ease;
+    }
+    .browse-btn:hover {
+      border-color: var(--indigo);
+      background: #2a2a36;
+    }
+    .remember {
+      display: flex;
+      align-items: center;
+      gap: 7px;
+      margin-top: 10px;
+      padding-left: 104px;
+      color: var(--muted);
+      font-size: 11.5px;
+      cursor: pointer;
+    }
+    .remember input { accent-color: var(--indigo); }
+    .actions {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 8px;
+      margin-top: 14px;
+    }
+    .btn-group {
+      display: flex;
+      gap: 8px;
+    }
+    .btn {
+      padding: 8px 15px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--bg-btn);
+      color: var(--text);
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: background 0.15s ease, border-color 0.15s ease;
+    }
+    .btn:hover {
+      background: #2c2c38;
+      border-color: var(--border-hover);
+    }
+    .btn-primary {
+      position: relative;
+      background:
+        linear-gradient(#1d1d27, #1d1d27) padding-box,
+        linear-gradient(90deg, var(--cyan), var(--indigo), var(--purple)) border-box;
+      border: 1.5px solid transparent;
+      color: #ffffff;
+      padding: 8px 18px;
+    }
+    .btn-primary:hover {
+      background:
+        linear-gradient(#262634, #262634) padding-box,
+        linear-gradient(90deg, var(--cyan), var(--indigo), var(--purple)) border-box;
+    }
+    .btn-ghost {
+      background: transparent;
+      border-color: transparent;
+      color: var(--muted);
+      padding-left: 4px;
+      padding-right: 4px;
+    }
+    .btn-ghost:hover {
+      color: var(--text);
+      background: transparent;
+      border-color: transparent;
+    }
+  </style>
+</head>
+<body>
+  <div class="header">
+    <div class="brand">
+      <img src="icons/icon48.png" alt="NOVA" />
+      <div>
+        <div class="title">Dosya İndirme Bilgisi</div>
+        <div class="subtitle">NOVA Download Manager • 32x Turbo</div>
+      </div>
+    </div>
+    <div class="size-pill" id="sizePill">Boyut: ...</div>
+  </div>
+
+  <div class="card">
+    <div class="field">
+      <label for="urlInput">URL</label>
+      <input type="text" id="urlInput" readonly />
+    </div>
+    <div class="field">
+      <label for="fileInput">Dosya Adı</label>
+      <input type="text" id="fileInput" placeholder="Dosya adı algılanıyor..." />
+    </div>
+    <div class="field">
+      <label for="categorySelect">Kategori</label>
+      <div class="inline-row">
+        <select id="categorySelect">
+          <option value="Genel">Genel</option>
+          <option value="Sıkıştırılmış">Sıkıştırılmış</option>
+          <option value="Programlar">Programlar</option>
+          <option value="Videolar">Videolar</option>
+          <option value="Belgeler">Belgeler</option>
+        </select>
+        <select id="connsSelect" style="max-width: 145px;">
+          <option value="8">8 Parça</option>
+          <option value="16">16 Parça</option>
+          <option value="24">24 Parça</option>
+          <option value="32" selected>32 Parça (Turbo)</option>
+        </select>
+      </div>
+    </div>
+    <div class="field">
+      <label for="dirInput">Kaydet (Klasör)</label>
+      <div class="inline-row">
+        <input type="text" id="dirInput" placeholder="Varsayılan İndirilenler klasörü" />
+        <button class="browse-btn" id="browseBtn" type="button">Gözat...</button>
+      </div>
+    </div>
+    <label class="remember">
+      <input type="checkbox" id="rememberCheck" checked />
+      <span id="rememberLabel">Bu kategori için seçilen klasörü hatırla</span>
+    </label>
+  </div>
+
+  <div class="actions">
+    <button class="btn btn-ghost" id="browserBtn" title="Tarayıcının kendi indirme yöneticisi ile indir">Tarayıcıyla İndir</button>
+    <div class="btn-group">
+      <button class="btn" id="laterBtn">Daha Sonra İndir</button>
+      <button class="btn btn-primary" id="startBtn">İndirmeyi Başlat</button>
+      <button class="btn" id="cancelBtn">İptal</button>
+    </div>
+  </div>
+
+  <script src="confirm.js"></script>
+</body>
+</html>
