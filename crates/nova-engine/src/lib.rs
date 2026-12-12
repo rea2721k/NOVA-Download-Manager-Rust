@@ -22,7 +22,22 @@ use tokio::sync::{Mutex, RwLock};
 use tokio_util::sync::CancellationToken;
 
 const DEFAULT_CHROME_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
-const WRITE_BUFFER_SIZE: usize = 2 * 1024 * 1024; // 2 MB lock-free zero-copy I/O buffer
+const WRITE_BUFFER_SIZE: usize = 4 * 1024 * 1024; // 4 MB lock-free zero-copy I/O buffer
+
+#[derive(Clone, Debug)]
+struct HostProfile {
+    optimal_conns: Option<u8>,
+    max_safe_conns: u8,
+}
+
+impl Default for HostProfile {
+    fn default() -> Self {
+        Self {
+            optimal_conns: None,
+            max_safe_conns: 32,
+        }
+    }
+}
 
 pub struct DownloadManager {
     items: Arc<RwLock<Vec<DownloadItem>>>,
@@ -31,6 +46,7 @@ pub struct DownloadManager {
     tokens: Arc<Mutex<HashMap<String, CancellationToken>>>,
     client: Client,
     shutdown_flag: Arc<AtomicBool>,
+    host_profiles: Arc<RwLock<HashMap<String, HostProfile>>>,
 }
 
 impl DownloadManager {
@@ -46,6 +62,7 @@ impl DownloadManager {
             tokens: Arc::new(Mutex::new(HashMap::new())),
             client,
             shutdown_flag: Arc::new(AtomicBool::new(false)),
+            host_profiles: Arc::new(RwLock::new(HashMap::new())),
         });
 
         if tokio::runtime::Handle::try_current().is_ok() {
@@ -656,6 +673,23 @@ impl DownloadManager {
                     .map(|c| Arc::new(tokio_native_tls::TlsConnector::from(c)));
             let dns_cache = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
             let n_workers = item.segments.len().max(1);
+            let host_key = url::Url::parse(&target_url)
+                .ok()
+                .and_then(|u| u.host_str().map(|s| s.to_ascii_lowercase()))
+                .unwrap_or_default();
+            let host_prof = if !host_key.is_empty() {
+                self.host_profiles.read().await.get(&host_key).cloned().unwrap_or_default()
+            } else {
+                HostProfile::default()
+            };
+            let max_allowed = n_workers.min(host_prof.max_safe_conns as usize).max(1);
+            let initial_active = if n_workers <= 4 {
+                max_allowed
+            } else {
+                host_prof.optimal_conns.unwrap_or(8).clamp(2, max_allowed as u8) as usize
+            };
+            let active_limit = Arc::new(std::sync::atomic::AtomicUsize::new(initial_active));
+            let rate_limited_flag = Arc::new(AtomicBool::new(false));
             let per_seg_limit = if speed_limit_bps > 0 {
                 (speed_limit_bps / n_workers as u64).max(16 * 1024)
             } else {
@@ -681,6 +715,8 @@ impl DownloadManager {
                     token.clone(),
                     max_retries,
                     per_seg_limit,
+                    Arc::clone(&active_limit),
+                    Arc::clone(&rate_limited_flag),
                 ));
                 handles.push(h);
             }
@@ -690,6 +726,10 @@ impl DownloadManager {
             let mut last_tick = Instant::now();
             let mut ema_speed = 0.0f64;
             let mut persist_tick = 0u32;
+            let mut grad_tick = 0u32;
+            let mut grad_prev_speed = 0.0f64;
+            let mut grad_settled = initial_active >= max_allowed || speed_limit_bps > 0 || host_prof.optimal_conns.is_some();
+            let mut learned_opt = host_prof.optimal_conns;
 
             while !handles.iter().all(|h| h.is_finished()) {
                 tokio::time::sleep(Duration::from_millis(250)).await;
@@ -706,6 +746,38 @@ impl DownloadManager {
                 } else {
                     ema_speed * 0.65 + inst_speed * 0.35
                 };
+
+                // Adaptive gradient connection controller (MDM-style):
+                // Scales connections up by +4 every 750ms while throughput grows >= 4%,
+                // and settles at the sweet spot to avoid TCP window contention on fast CDNs.
+                grad_tick += 1;
+                if rate_limited_flag.load(Ordering::Relaxed) {
+                    grad_settled = true;
+                    let capped = active_limit.load(Ordering::Relaxed).max(2) as u8;
+                    learned_opt = Some(capped);
+                } else if !grad_settled && grad_tick >= 3 && grad_tick % 3 == 0 && ema_speed > 1024.0 {
+                    let cur_lim = active_limit.load(Ordering::Relaxed);
+                    if grad_prev_speed <= 1.0 {
+                        grad_prev_speed = ema_speed;
+                        let next_lim = (cur_lim + 4).min(max_allowed);
+                        active_limit.store(next_lim, Ordering::Release);
+                        if next_lim >= max_allowed {
+                            grad_settled = true;
+                            learned_opt = Some(next_lim as u8);
+                        }
+                    } else if ema_speed >= grad_prev_speed * 1.04 {
+                        grad_prev_speed = ema_speed;
+                        let next_lim = (cur_lim + 4).min(max_allowed);
+                        active_limit.store(next_lim, Ordering::Release);
+                        learned_opt = Some(next_lim as u8);
+                        if next_lim >= max_allowed {
+                            grad_settled = true;
+                        }
+                    } else {
+                        grad_settled = true;
+                        learned_opt = Some(cur_lim as u8);
+                    }
+                }
 
                 let mut seg_speeds = Vec::with_capacity(seg_ctrs.len());
                 for (i, ctr) in seg_ctrs.iter().enumerate() {
@@ -761,6 +833,16 @@ impl DownloadManager {
                             run_error = Some(format!("İş parçacığı hatası: {e}"));
                         }
                     }
+                }
+            }
+            if !host_key.is_empty() {
+                let mut hp_guard = self.host_profiles.write().await;
+                let entry = hp_guard.entry(host_key).or_default();
+                if rate_limited_flag.load(Ordering::Relaxed) {
+                    entry.max_safe_conns = (active_limit.load(Ordering::Relaxed) as u8).max(2);
+                    entry.optimal_conns = Some(entry.max_safe_conns);
+                } else if let Some(opt) = learned_opt {
+                    entry.optimal_conns = Some(opt);
                 }
             }
             if let Err(e) = writer.finish().await {
@@ -1185,48 +1267,6 @@ async fn probe_url(
     item: &DownloadItem,
     token: &CancellationToken,
 ) -> Result<ProbeResult, String> {
-    let mut req = client.head(&item.url);
-    if let Some(r) = &item.referrer {
-        if let Ok(v) = HeaderValue::from_str(r) {
-            req = req.header(REFERER, v);
-        }
-    }
-    if let Some(c) = &item.cookies {
-        if let Ok(v) = HeaderValue::from_str(c) {
-            req = req.header(COOKIE, v);
-        }
-    }
-
-    let head_res = tokio::select! {
-        _ = token.cancelled() => return Err("İptal edildi".to_string()),
-        r = req.send() => r,
-    };
-
-    if let Ok(resp) = head_res {
-        if resp.status().is_success() {
-            let final_url = resp.url().to_string();
-            let headers = resp.headers();
-            let total_bytes = headers
-                .get(CONTENT_LENGTH)
-                .and_then(|v| v.to_str().ok())
-                .and_then(|s| s.parse::<u64>().ok());
-            let supports_ranges = headers
-                .get(ACCEPT_RANGES)
-                .and_then(|v| v.to_str().ok())
-                .map(|s| s.eq_ignore_ascii_case("bytes"))
-                .unwrap_or(false);
-            let file_name = parse_content_disposition(headers);
-            if total_bytes.is_some() && supports_ranges {
-                return Ok(ProbeResult {
-                    final_url,
-                    total_bytes,
-                    supports_ranges,
-                    file_name,
-                });
-            }
-        }
-    }
-
     let mut req = client.get(&item.url).header(RANGE, "bytes=0-0");
     if let Some(r) = &item.referrer {
         if let Ok(v) = HeaderValue::from_str(r) {
@@ -1239,9 +1279,30 @@ async fn probe_url(
         }
     }
 
-    let resp = tokio::select! {
+    let get_res = tokio::select! {
         _ = token.cancelled() => return Err("İptal edildi".to_string()),
-        r = req.send() => r.map_err(|e| format!("Bağlantı hatası: {e}"))?,
+        r = req.send() => r,
+    };
+
+    let resp = match get_res {
+        Ok(r) if r.status().is_success() || r.status().as_u16() == 206 => r,
+        _ => {
+            let mut hreq = client.head(&item.url);
+            if let Some(r) = &item.referrer {
+                if let Ok(v) = HeaderValue::from_str(r) {
+                    hreq = hreq.header(REFERER, v);
+                }
+            }
+            if let Some(c) = &item.cookies {
+                if let Ok(v) = HeaderValue::from_str(c) {
+                    hreq = hreq.header(COOKIE, v);
+                }
+            }
+            tokio::select! {
+                _ = token.cancelled() => return Err("İptal edildi".to_string()),
+                r = hreq.send() => r.map_err(|e| format!("Bağlantı hatası: {e}"))?,
+            }
+        }
     };
 
     if !resp.status().is_success() && resp.status().as_u16() != 206 {
@@ -1370,7 +1431,7 @@ fn cleanup_part_files(part_path: &Path) {
     }
 }
 
-const DISK_WRITER_THREADS: usize = 6;
+const DISK_WRITER_THREADS: usize = 4;
 
 struct DiskWriterHandle {
     write_txs: Vec<tokio::sync::mpsc::Sender<(u64, Vec<u8>)>>,
@@ -1572,6 +1633,14 @@ impl WorkPool {
     }
 
     #[inline]
+    fn is_slot_done(&self, idx: usize) -> bool {
+        match self.slots.get(idx) {
+            Some(s) => s.cursor.load(Ordering::Acquire) > s.end.load(Ordering::Acquire),
+            None => true,
+        }
+    }
+
+    #[inline]
     fn current_range(&self, idx: usize) -> Option<(u64, u64)> {
         let s = self.slots.get(idx)?;
         let cur = s.cursor.load(Ordering::Acquire);
@@ -1618,6 +1687,26 @@ impl WorkPool {
 
     fn steal_next(&self, thief_idx: usize) -> Option<(u64, u64)> {
         let _guard = self.steal_lock.lock().ok()?;
+
+        // First claim any untouched Pending slot (state == 0) left behind by adaptive gating
+        for (i, s) in self.slots.iter().enumerate() {
+            if i == thief_idx || s.state.load(Ordering::Acquire) != 0 {
+                continue;
+            }
+            let cur = s.cursor.load(Ordering::Acquire);
+            let end = s.end.load(Ordering::Acquire);
+            if cur <= end {
+                s.state.store(2, Ordering::Release);
+                s.cursor.store(end + 1, Ordering::Release);
+                let t = &self.slots[thief_idx];
+                t.start.store(cur, Ordering::Release);
+                t.end.store(end, Ordering::Release);
+                t.cursor.store(cur, Ordering::Release);
+                t.state.store(1, Ordering::Release);
+                return Some((cur, end));
+            }
+        }
+
         let mut best_idx: Option<usize> = None;
         let mut best_rem: u64 = 0;
 
@@ -1629,7 +1718,7 @@ impl WorkPool {
             let end = s.end.load(Ordering::Acquire);
             if cur <= end {
                 let rem = end - cur + 1;
-                if rem >= 8 * 1024 * 1024 && rem > best_rem {
+                if rem >= 512 * 1024 && rem > best_rem {
                     best_rem = rem;
                     best_idx = Some(i);
                 }
@@ -1640,7 +1729,7 @@ impl WorkPool {
         let v = &self.slots[v_idx];
         let v_cur = v.cursor.load(Ordering::Acquire);
         let old_end = v.end.load(Ordering::Acquire);
-        if v_cur > old_end || (old_end - v_cur + 1) < 8 * 1024 * 1024 {
+        if v_cur > old_end || (old_end - v_cur + 1) < 512 * 1024 {
             return None;
         }
         let mid = v_cur + (old_end - v_cur + 1) / 2;
@@ -1723,23 +1812,29 @@ async fn run_work_stealing_worker(
     token: CancellationToken,
     max_retries: u8,
     per_seg_limit_bps: u64,
+    active_limit: Arc<std::sync::atomic::AtomicUsize>,
+    rate_limited_flag: Arc<AtomicBool>,
 ) -> Result<(), String> {
-    let ramp_delay_ms = match worker_idx {
-        0..=7 => 0,
-        8..=15 => 15,
-        16..=23 => 30,
-        _ => 45,
-    };
-    if ramp_delay_ms > 0 {
+    while worker_idx >= active_limit.load(Ordering::Acquire) {
+        if token.is_cancelled() {
+            return Ok(());
+        }
+        // If our slot was already stolen/completed by an active worker, exit cleanly
+        if pool.is_slot_done(worker_idx) {
+            return Ok(());
+        }
         tokio::select! {
             _ = token.cancelled() => return Ok(()),
-            _ = tokio::time::sleep(Duration::from_millis(ramp_delay_ms)) => {}
+            _ = tokio::time::sleep(Duration::from_millis(50)) => {}
         }
     }
     let mut force_reqwest = tls_connector.is_none();
     let mut warm_conn: Option<(String, FastStream)> = None;
 
     loop {
+        if worker_idx >= active_limit.load(Ordering::Acquire) {
+            return Ok(());
+        }
         let Some((_cur_start, _cur_end)) = pool.current_range(worker_idx).or_else(|| pool.steal_next(worker_idx)) else {
             pool.set_state(worker_idx, SegmentState::Completed);
             return Ok(());
@@ -1805,6 +1900,15 @@ async fn run_work_stealing_worker(
                     if err == "FALLBACK_REQWEST" {
                         force_reqwest = true;
                         continue;
+                    }
+                    if err.starts_with("RATE_LIMIT:") {
+                        rate_limited_flag.store(true, Ordering::Release);
+                        let cur_lim = active_limit.load(Ordering::Acquire);
+                        let next_lim = ((cur_lim * 3) / 4).max(2);
+                        active_limit.store(next_lim, Ordering::Release);
+                        if worker_idx >= next_lim {
+                            return Ok(());
+                        }
                     }
                     if token.is_cancelled() || attempt >= max_retries {
                         pool.set_state(worker_idx, SegmentState::Failed);
@@ -2034,6 +2138,9 @@ async fn download_range_fast(
         if is_chunked || (status_code == 200 && start_pos > 0) {
             return Err("FALLBACK_REQWEST".to_string());
         }
+        if status_code == 429 || status_code == 503 {
+            return Err(format!("RATE_LIMIT:{status_code}"));
+        }
         if status_code != 206 && status_code != 200 {
             return Err(format!("Parça {worker_idx} HTTP {status_code}"));
         }
@@ -2217,7 +2324,6 @@ async fn open_fast_stream(
     }
     .map_err(|e| format!("Parça {worker_idx} soket hatası: {e}"))?;
 
-    let _ = sock.set_recv_buffer_size(2 * 1024 * 1024);
     let _ = sock.set_send_buffer_size(256 * 1024);
     let _ = sock.set_nodelay(true);
 
@@ -2288,8 +2394,12 @@ async fn download_range_segment_reqwest(
         r = req.send() => r.map_err(|e| format!("Parça {worker_idx} bağlantı hatası: {e}"))?,
     };
 
-    if !resp.status().is_success() && resp.status().as_u16() != 206 {
-        return Err(format!("Parça {worker_idx} HTTP {}", resp.status().as_u16()));
+    let code = resp.status().as_u16();
+    if code == 429 || code == 503 {
+        return Err(format!("RATE_LIMIT:{code}"));
+    }
+    if !resp.status().is_success() && code != 206 {
+        return Err(format!("Parça {worker_idx} HTTP {code}"));
     }
 
     let mut stream = resp.bytes_stream();

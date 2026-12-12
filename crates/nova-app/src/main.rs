@@ -152,6 +152,7 @@ struct NovaApp {
     detail_window_id: Option<String>,
     detail_needs_focus: bool,
     detail_focus_frames: u8,
+    detail_auto_opened: bool,
     known_ids: HashSet<String>,
     initial_sync_done: bool,
     update_available: Option<(String, String)>,
@@ -243,6 +244,7 @@ impl NovaApp {
             detail_window_id: None,
             detail_needs_focus: false,
             detail_focus_frames: 0,
+            detail_auto_opened: false,
             known_ids: HashSet::new(),
             initial_sync_done: false,
             update_available: None,
@@ -300,6 +302,17 @@ impl NovaApp {
                         self.detail_window_id = Some(new_id);
                         self.detail_needs_focus = true;
                         self.detail_focus_frames = 3;
+                        self.detail_auto_opened = true;
+                    }
+                    if self.detail_auto_opened {
+                        if let Some(ref open_id) = self.detail_window_id {
+                            if let Some(open_it) = items.iter().find(|i| &i.id == open_id) {
+                                if matches!(open_it.status, DownloadStatus::Completed | DownloadStatus::Cancelled) {
+                                    self.detail_window_id = None;
+                                    self.detail_auto_opened = false;
+                                }
+                            }
+                        }
                     }
                     self.known_ids = items.iter().map(|i| i.id.clone()).collect();
                     self.prev_active_ids = items
@@ -810,6 +823,7 @@ impl eframe::App for NovaApp {
                                 self.detail_window_id = self.selected_id.clone();
                                 self.detail_needs_focus = true;
                                 self.detail_focus_frames = 3;
+                                self.detail_auto_opened = false;
                             }
                             if ui
                                 .add(
@@ -1543,6 +1557,7 @@ impl NovaApp {
                             self.detail_window_id = self.selected_id.clone();
                                 self.detail_needs_focus = true;
                                 self.detail_focus_frames = 3;
+                                self.detail_auto_opened = false;
                         }
                     }
 
@@ -1567,6 +1582,7 @@ impl NovaApp {
                             self.detail_window_id = self.selected_id.clone();
                                 self.detail_needs_focus = true;
                                 self.detail_focus_frames = 3;
+                                self.detail_auto_opened = false;
                             ui.close_menu();
                         }
                         if item.status == DownloadStatus::Completed && ui.button(tr(lang, "Dosyayı Aç", "Open File")).clicked() {
@@ -1841,6 +1857,7 @@ impl NovaApp {
         }
         if should_close {
             self.detail_window_id = None;
+            self.detail_auto_opened = false;
         }
     }
 
