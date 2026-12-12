@@ -55,6 +55,23 @@ pub fn launch_ui_detached() -> Result<(), String> {
         .map_err(|e| format!("Arayüz başlatılamadı: {e}"))
 }
 
+pub fn launch_detail_detached(id: &str, auto_close: bool) -> Result<(), String> {
+    let exe = find_sibling_exe("nova.exe")
+        .ok_or_else(|| "nova.exe bulunamadı".to_string())?;
+    let mut cmd = Command::new(exe);
+    cmd.arg("--detail").arg(id);
+    if auto_close {
+        cmd.arg("--auto");
+    }
+    #[cfg(windows)]
+    {
+        cmd.creation_flags(DETACHED_PROCESS);
+    }
+    cmd.spawn()
+        .map(|_| ())
+        .map_err(|e| format!("Detay penceresi başlatılamadı: {e}"))
+}
+
 pub fn send_request_blocking(req: &IpcRequest) -> Result<IpcResponse, String> {
     let payload = serde_json::to_string(req).map_err(|e| e.to_string())?;
 

@@ -266,7 +266,7 @@ async fn handle_ipc(
         {
             Ok(item) => {
                 if auto_start && now_epoch_ms().saturating_sub(last_ui_poll_ms.load(Ordering::Relaxed)) > 2500 {
-                    let _ = nova_ipc::launch_ui_detached();
+                    let _ = nova_ipc::launch_detail_detached(&item.id, true);
                 }
                 IpcResponse::Enqueued { item }
             }

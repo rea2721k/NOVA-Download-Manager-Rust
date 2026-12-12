@@ -299,20 +299,7 @@ impl NovaApp {
                     };
                     if let Some(new_id) = newly_started_id {
                         self.selected_id = Some(new_id.clone());
-                        self.detail_window_id = Some(new_id);
-                        self.detail_needs_focus = true;
-                        self.detail_focus_frames = 3;
-                        self.detail_auto_opened = true;
-                    }
-                    if self.detail_auto_opened {
-                        if let Some(ref open_id) = self.detail_window_id {
-                            if let Some(open_it) = items.iter().find(|i| &i.id == open_id) {
-                                if matches!(open_it.status, DownloadStatus::Completed | DownloadStatus::Cancelled) {
-                                    self.detail_window_id = None;
-                                    self.detail_auto_opened = false;
-                                }
-                            }
-                        }
+                        let _ = nova_ipc::launch_detail_detached(&new_id, true);
                     }
                     self.known_ids = items.iter().map(|i| i.id.clone()).collect();
                     self.prev_active_ids = items
@@ -613,7 +600,7 @@ impl eframe::App for NovaApp {
                     ui.vertical(|ui| {
                         ui.horizontal(|ui| {
                             ui.label(RichText::new("NOVA").size(16.5).strong().color(theme::TEXT_PRIMARY));
-                            ui.label(RichText::new("v2.2").size(10.0).strong().color(theme::PURPLE));
+                            ui.label(RichText::new(concat!("v", env!("CARGO_PKG_VERSION"))).size(10.0).strong().color(theme::PURPLE));
                         });
                         ui.label(
                             RichText::new(format!("{}x TURBO", self.settings.default_connections))
@@ -820,10 +807,9 @@ impl eframe::App for NovaApp {
                                 )
                                 .clicked()
                             {
-                                self.detail_window_id = self.selected_id.clone();
-                                self.detail_needs_focus = true;
-                                self.detail_focus_frames = 3;
-                                self.detail_auto_opened = false;
+                                if let Some(ref id) = self.selected_id {
+                                    let _ = nova_ipc::launch_detail_detached(id, false);
+                                }
                             }
                             if ui
                                 .add(
@@ -1035,7 +1021,7 @@ impl eframe::App for NovaApp {
             });
 
         self.render_modals(ctx);
-        self.render_detail_viewport(ctx);
+        let _ = self.detail_window_id.as_ref();
     }
 }
 
@@ -1554,10 +1540,9 @@ impl NovaApp {
                             let _ = open::that(item.full_path());
                         } else {
                             self.selected_id = Some(item.id.clone());
-                            self.detail_window_id = self.selected_id.clone();
-                                self.detail_needs_focus = true;
-                                self.detail_focus_frames = 3;
-                                self.detail_auto_opened = false;
+                            if let Some(ref id) = self.selected_id {
+                                    let _ = nova_ipc::launch_detail_detached(id, false);
+                                }
                         }
                     }
 
@@ -1579,10 +1564,9 @@ impl NovaApp {
 
                         if ui.button(format!("{}-{}", item.segments.len().max(1), tr(lang, "Parça Bağlantı Detayı", "Segment Details"))).clicked() {
                             self.selected_id = Some(item.id.clone());
-                            self.detail_window_id = self.selected_id.clone();
-                                self.detail_needs_focus = true;
-                                self.detail_focus_frames = 3;
-                                self.detail_auto_opened = false;
+                            if let Some(ref id) = self.selected_id {
+                                    let _ = nova_ipc::launch_detail_detached(id, false);
+                                }
                             ui.close_menu();
                         }
                         if item.status == DownloadStatus::Completed && ui.button(tr(lang, "Dosyayı Aç", "Open File")).clicked() {
@@ -3315,7 +3299,293 @@ fn build_window_icon() -> egui::IconData {
     }
 }
 
+struct DetailPopupApp {
+    cmd_tx: Sender<WorkerCmd>,
+    evt_rx: Receiver<WorkerEvent>,
+    target_id: String,
+    auto_close: bool,
+    item: Option<DownloadItem>,
+    settings: AppSettings,
+    speed_history: VecDeque<f64>,
+    detail_tab: u8,
+    detail_parts_open: bool,
+    focus_frames: u8,
+    last_poll: Instant,
+    prev_title: String,
+}
+
+impl DetailPopupApp {
+    fn new(cc: &eframe::CreationContext<'_>, target_id: String, auto_close: bool) -> Self {
+        theme::apply_nova_theme(&cc.egui_ctx);
+        let (cmd_tx, cmd_rx) = mpsc::channel::<WorkerCmd>();
+        let (evt_tx, evt_rx) = mpsc::channel::<WorkerEvent>();
+        let ctx_clone = cc.egui_ctx.clone();
+        std::thread::spawn(move || worker_loop(cmd_rx, evt_tx, ctx_clone));
+        let _ = cmd_tx.send(WorkerCmd::Send(IpcRequest::GetSettings));
+        let _ = cmd_tx.send(WorkerCmd::Refresh);
+        Self {
+            cmd_tx,
+            evt_rx,
+            target_id,
+            auto_close,
+            item: None,
+            settings: AppSettings::default(),
+            speed_history: VecDeque::from(vec![0.0; 48]),
+            detail_tab: 0,
+            detail_parts_open: false,
+            focus_frames: 4,
+            last_poll: Instant::now(),
+            prev_title: String::new(),
+        }
+    }
+}
+
+impl eframe::App for DetailPopupApp {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        while let Ok(evt) = self.evt_rx.try_recv() {
+            match evt {
+                WorkerEvent::Downloads { items, .. } => {
+                    if let Some(found) = items.into_iter().find(|i| i.id == self.target_id) {
+                        if self.speed_history.len() >= 48 {
+                            self.speed_history.pop_front();
+                        }
+                        self.speed_history.push_back(found.speed_bps);
+                        self.item = Some(found);
+                    }
+                }
+                WorkerEvent::Settings(s) => {
+                    self.settings = s;
+                }
+                _ => {}
+            }
+        }
+
+        if self.last_poll.elapsed() >= Duration::from_millis(250) {
+            self.last_poll = Instant::now();
+            let _ = self.cmd_tx.send(WorkerCmd::Refresh);
+        }
+        ctx.request_repaint_after(Duration::from_millis(250));
+
+        if self.focus_frames > 0 {
+            if self.focus_frames == 4 {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(egui::WindowLevel::AlwaysOnTop));
+                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            }
+            self.focus_frames -= 1;
+            if self.focus_frames == 0 {
+                ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(egui::WindowLevel::Normal));
+            }
+        }
+
+        let lang = self.settings.language;
+        if let Some(ref item) = self.item {
+            if self.auto_close && matches!(item.status, DownloadStatus::Completed | DownloadStatus::Cancelled) {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                return;
+            }
+            let pct = (item.progress() * 100.0).round() as u32;
+            let title = format!("{pct}%-{}", item.file_name);
+            if title != self.prev_title {
+                self.prev_title = title.clone();
+                ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
+            }
+        }
+
+        let prev_parts = self.detail_parts_open;
+        let mut should_close = false;
+        let mut action_pause = false;
+        let mut action_resume = false;
+        let speed_samples: Vec<f64> = self.speed_history.iter().copied().collect();
+        let item_opt = self.item.clone();
+
+        egui::CentralPanel::default()
+            .frame(
+                egui::Frame::new()
+                    .fill(theme::BG_CANVAS)
+                    .inner_margin(Margin::same(14)),
+            )
+            .show(ctx, |ui| {
+                if let Some(ref item) = item_opt {
+                    ui.horizontal(|ui| {
+                        if widgets::segmented_tab_pill(ui, tr(lang, "Bilgi", "Info"), self.detail_tab == 0).clicked() {
+                            self.detail_tab = 0;
+                        }
+                        if widgets::segmented_tab_pill(ui, tr(lang, "Ayarlar", "Settings"), self.detail_tab == 1).clicked() {
+                            self.detail_tab = 1;
+                        }
+                    });
+                    ui.add_space(8.0);
+
+                    egui::Frame::new()
+                        .fill(theme::BG_CARD)
+                        .stroke(Stroke::new(1.0f32, theme::BORDER))
+                        .corner_radius(CornerRadius::same(10))
+                        .inner_margin(Margin::same(12))
+                        .show(ui, |ui| {
+                            if self.detail_tab == 0 {
+                                let status_str = item.status.label(lang);
+                                let eta_str = format_eta(item.eta_seconds);
+                                let size_str = item.total_bytes.map(format_bytes).unwrap_or_else(|| "—".to_string());
+
+                                egui::Grid::new("standalone_detail_info_grid")
+                                    .num_columns(2)
+                                    .spacing([24.0, 6.0])
+                                    .show(ui, |ui| {
+                                        let rows = [
+                                            (tr(lang, "Ad:", "Name:"), item.file_name.clone(), theme::TEXT_PRIMARY),
+                                            (tr(lang, "Durum:", "Status:"), status_str.to_string(), theme::TEXT_PRIMARY),
+                                            (tr(lang, "Boyut:", "Size:"), size_str, theme::TEXT_PRIMARY),
+                                            (tr(lang, "İndirilen:", "Downloaded:"), format_bytes(item.downloaded_bytes), theme::TEXT_PRIMARY),
+                                            (tr(lang, "Hız:", "Speed:"), format_speed(item.speed_bps), theme::TEXT_PRIMARY),
+                                            (tr(lang, "Kalan Süre:", "Remaining Time:"), eta_str, theme::TEXT_PRIMARY),
+                                            (
+                                                tr(lang, "Devam Desteği:", "Resume Support:"),
+                                                if item.supports_ranges {
+                                                    tr(lang, "Evet", "Yes").to_string()
+                                                } else {
+                                                    tr(lang, "Hayır", "No").to_string()
+                                                },
+                                                if item.supports_ranges { theme::SUCCESS } else { theme::WARNING },
+                                            ),
+                                        ];
+                                        for (k, v, col) in rows {
+                                            ui.label(RichText::new(k).size(12.0).color(theme::TEXT_MUTED));
+                                            ui.label(RichText::new(v).size(12.0).color(col));
+                                            ui.end_row();
+                                        }
+                                    });
+                            } else {
+                                ui.label(RichText::new(tr(lang, "Bağlantı Adresi:", "URL:")).size(11.5).color(theme::TEXT_MUTED));
+                                ui.horizontal(|ui| {
+                                    let mut u = item.url.clone();
+                                    ui.add(egui::TextEdit::singleline(&mut u).desired_width(430.0));
+                                    if ui.button("📋").clicked() {
+                                        ui.ctx().copy_text(item.url.clone());
+                                    }
+                                });
+                                ui.add_space(6.0);
+                                ui.label(RichText::new(format!("{}: {}", tr(lang, "Kayıt Yolu", "Destination"), item.destination_dir)).size(11.5).color(theme::TEXT_SECONDARY));
+                                ui.add_space(6.0);
+                                widgets::draw_sparkline(ui, &speed_samples, 56.0);
+                            }
+                        });
+
+                    ui.add_space(10.0);
+                    let prog_col = match item.status {
+                        DownloadStatus::Paused => Some(theme::WARNING),
+                        DownloadStatus::Failed => Some(theme::DANGER),
+                        _ => None,
+                    };
+                    widgets::draw_progress_bar(ui, item.progress(), 10.0, prog_col);
+
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        let arrow = if self.detail_parts_open { "^" } else { "v" };
+                        if ui.button(format!("{arrow} {}", tr(lang, "Parça Bilgisi", "Part Info"))).clicked() {
+                            self.detail_parts_open = !self.detail_parts_open;
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.button(tr(lang, "Kapat", "Close")).clicked() {
+                                should_close = true;
+                            }
+                            if item.status == DownloadStatus::Downloading || item.status == DownloadStatus::Probing {
+                                if ui.button(format!("⏸ {}", tr(lang, "Duraklat", "Pause"))).clicked() {
+                                    action_pause = true;
+                                }
+                            } else if item.status == DownloadStatus::Paused || item.status == DownloadStatus::Failed {
+                                if ui.button(format!("▶ {}", tr(lang, "Devam Et", "Resume"))).clicked() {
+                                    action_resume = true;
+                                }
+                            }
+                        });
+                    });
+
+                    if self.detail_parts_open {
+                        ui.add_space(8.0);
+                        widgets::draw_mini_segments(ui, &item.segments);
+                        ui.add_space(6.0);
+                        egui::Frame::new()
+                            .fill(theme::BG_CARD)
+                            .stroke(Stroke::new(1.0f32, theme::BORDER))
+                            .corner_radius(CornerRadius::same(8))
+                            .inner_margin(Margin::same(8))
+                            .show(ui, |ui| {
+                                egui::ScrollArea::vertical().max_height(130.0).show(ui, |ui| {
+                                    egui::Grid::new("standalone_detail_parts_table")
+                                        .num_columns(4)
+                                        .spacing([18.0, 4.0])
+                                        .show(ui, |ui| {
+                                            ui.label(RichText::new("#").size(11.5).strong().color(theme::TEXT_MUTED));
+                                            ui.label(RichText::new(tr(lang, "Durum", "Status")).size(11.5).strong().color(theme::TEXT_MUTED));
+                                            ui.label(RichText::new(tr(lang, "İndirilen", "Downloaded")).size(11.5).strong().color(theme::TEXT_MUTED));
+                                            ui.label(RichText::new(tr(lang, "Toplam", "Total")).size(11.5).strong().color(theme::TEXT_MUTED));
+                                            ui.end_row();
+
+                                            for seg in &item.segments {
+                                                let (st_txt, st_col) = match seg.state {
+                                                    SegmentState::Completed => (tr(lang, "Tamamlandı", "Completed"), theme::SUCCESS),
+                                                    SegmentState::Active => (tr(lang, "Veri Alınıyor", "Receiving Data"), theme::TEXT_PRIMARY),
+                                                    SegmentState::Failed => (tr(lang, "Hata", "Failed"), theme::DANGER),
+                                                    SegmentState::Pending => (tr(lang, "Bekliyor", "Pending"), theme::TEXT_MUTED),
+                                                };
+                                                let total_seg = if seg.end >= seg.start { seg.end - seg.start + 1 } else { 0 };
+                                                ui.label(RichText::new(format!("{}", seg.index + 1)).size(11.5).color(theme::TEXT_SECONDARY));
+                                                ui.label(RichText::new(st_txt).size(11.5).color(st_col));
+                                                ui.label(RichText::new(format_bytes(seg.downloaded)).size(11.5).color(theme::TEXT_PRIMARY));
+                                                ui.label(RichText::new(format_bytes(total_seg)).size(11.5).color(theme::TEXT_SECONDARY));
+                                                ui.end_row();
+                                            }
+                                        });
+                                });
+                            });
+                    }
+                } else {
+                    ui.label(tr(lang, "Bağlanıyor...", "Connecting..."));
+                }
+            });
+
+        if self.detail_parts_open != prev_parts {
+            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(Vec2::new(
+                540.0,
+                if self.detail_parts_open { 475.0 } else { 295.0 },
+            )));
+        }
+        if action_pause {
+            let _ = self.cmd_tx.send(WorkerCmd::Send(IpcRequest::Pause { id: self.target_id.clone() }));
+        }
+        if action_resume {
+            let _ = self.cmd_tx.send(WorkerCmd::Send(IpcRequest::Resume { id: self.target_id.clone() }));
+        }
+        if should_close {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+    }
+}
+
 fn main() -> eframe::Result<()> {
+    let args: Vec<String> = std::env::args().collect();
+    if let Some(pos) = args.iter().position(|a| a == "--detail") {
+        if let Some(target_id) = args.get(pos + 1).cloned() {
+            let auto_close = args.iter().any(|a| a == "--auto");
+            let viewport = egui::ViewportBuilder::default()
+                .with_title("NOVA İndirme")
+                .with_inner_size([540.0, 295.0])
+                .with_resizable(false)
+                .with_active(true)
+                .with_icon(build_window_icon());
+            let options = eframe::NativeOptions {
+                viewport,
+                ..Default::default()
+            };
+            return eframe::run_native(
+                "NOVA İndirme",
+                options,
+                Box::new(move |cc| Ok(Box::new(DetailPopupApp::new(cc, target_id, auto_close)))),
+            );
+        }
+    }
+
     let viewport = egui::ViewportBuilder::default()
         .with_title("NOVA Download Manager")
         .with_inner_size([1280.0, 780.0])
