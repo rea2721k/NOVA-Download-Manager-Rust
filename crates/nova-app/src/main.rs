@@ -150,6 +150,10 @@ struct NovaApp {
     detail_tab: u8,
     detail_parts_open: bool,
     detail_window_id: Option<String>,
+    detail_needs_focus: bool,
+    detail_focus_frames: u8,
+    known_ids: HashSet<String>,
+    initial_sync_done: bool,
     update_available: Option<(String, String)>,
     update_checking: bool,
     update_downloading: bool,
@@ -235,8 +239,12 @@ impl NovaApp {
             add_browse_path: String::new(),
             add_settings_open: false,
             detail_tab: 0,
-            detail_parts_open: true,
+            detail_parts_open: false,
             detail_window_id: None,
+            detail_needs_focus: false,
+            detail_focus_frames: 0,
+            known_ids: HashSet::new(),
+            initial_sync_done: false,
             update_available: None,
             update_checking: false,
             update_downloading: false,
@@ -268,6 +276,32 @@ impl NovaApp {
                             }
                         }
                     }
+                    let newly_started_id = if !self.initial_sync_done {
+                        self.initial_sync_done = true;
+                        let now_utc = chrono::Utc::now();
+                        items
+                            .iter()
+                            .find(|i| {
+                                matches!(i.status, DownloadStatus::Downloading | DownloadStatus::Probing)
+                                    && (now_utc - i.created_at).num_seconds().abs() <= 25
+                            })
+                            .map(|i| i.id.clone())
+                    } else {
+                        items
+                            .iter()
+                            .find(|i| {
+                                matches!(i.status, DownloadStatus::Downloading | DownloadStatus::Probing)
+                                    && (!self.known_ids.contains(&i.id) || !self.prev_active_ids.contains(&i.id))
+                            })
+                            .map(|i| i.id.clone())
+                    };
+                    if let Some(new_id) = newly_started_id {
+                        self.selected_id = Some(new_id.clone());
+                        self.detail_window_id = Some(new_id);
+                        self.detail_needs_focus = true;
+                        self.detail_focus_frames = 3;
+                    }
+                    self.known_ids = items.iter().map(|i| i.id.clone()).collect();
                     self.prev_active_ids = items
                         .iter()
                         .filter(|i| i.status.is_active())
@@ -774,6 +808,8 @@ impl eframe::App for NovaApp {
                                 .clicked()
                             {
                                 self.detail_window_id = self.selected_id.clone();
+                                self.detail_needs_focus = true;
+                                self.detail_focus_frames = 3;
                             }
                             if ui
                                 .add(
@@ -1505,6 +1541,8 @@ impl NovaApp {
                         } else {
                             self.selected_id = Some(item.id.clone());
                             self.detail_window_id = self.selected_id.clone();
+                                self.detail_needs_focus = true;
+                                self.detail_focus_frames = 3;
                         }
                     }
 
@@ -1527,6 +1565,8 @@ impl NovaApp {
                         if ui.button(format!("{}-{}", item.segments.len().max(1), tr(lang, "Parça Bağlantı Detayı", "Segment Details"))).clicked() {
                             self.selected_id = Some(item.id.clone());
                             self.detail_window_id = self.selected_id.clone();
+                                self.detail_needs_focus = true;
+                                self.detail_focus_frames = 3;
                             ui.close_menu();
                         }
                         if item.status == DownloadStatus::Completed && ui.button(tr(lang, "Dosyayı Aç", "Open File")).clicked() {
@@ -1601,18 +1641,34 @@ impl NovaApp {
         let mut should_close = false;
         let mut new_tab = self.detail_tab;
         let mut new_parts_open = self.detail_parts_open;
+        let prev_parts_open = self.detail_parts_open;
+        let mut needs_focus = self.detail_needs_focus;
+        let mut focus_frames = self.detail_focus_frames;
         let mut action_pause = false;
         let mut action_resume = false;
         let speed_samples: Vec<f64> = self.speed_history.iter().copied().collect();
+        let target_h = if self.detail_parts_open { 475.0 } else { 295.0 };
 
         ctx.show_viewport_immediate(
             egui::ViewportId::from_hash_of("nova_live_detail_window"),
             egui::ViewportBuilder::default()
                 .with_title(win_title)
-                .with_inner_size([540.0, 440.0])
-                .with_resizable(false),
+                .with_inner_size([540.0, target_h])
+                .with_resizable(false)
+                .with_active(true),
             |v_ctx, _class| {
                 theme::apply_nova_theme(v_ctx);
+                if needs_focus {
+                    v_ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                    v_ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(egui::WindowLevel::AlwaysOnTop));
+                    v_ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                    needs_focus = false;
+                } else if focus_frames > 0 {
+                    focus_frames -= 1;
+                    if focus_frames == 0 {
+                        v_ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(egui::WindowLevel::Normal));
+                    }
+                }
                 if v_ctx.input(|i| i.viewport().close_requested()) {
                     should_close = true;
                 }
@@ -1767,8 +1823,16 @@ impl NovaApp {
             },
         );
 
+        if new_parts_open != prev_parts_open {
+            ctx.send_viewport_cmd_to(
+                egui::ViewportId::from_hash_of("nova_live_detail_window"),
+                egui::ViewportCommand::InnerSize(Vec2::new(540.0, if new_parts_open { 475.0 } else { 295.0 })),
+            );
+        }
         self.detail_tab = new_tab;
         self.detail_parts_open = new_parts_open;
+        self.detail_needs_focus = needs_focus;
+        self.detail_focus_frames = focus_frames;
         if action_pause {
             let _ = self.cmd_tx.send(WorkerCmd::Send(IpcRequest::Pause { id: target_id.clone() }));
         }

@@ -22,7 +22,7 @@ use tokio::sync::{Mutex, RwLock};
 use tokio_util::sync::CancellationToken;
 
 const DEFAULT_CHROME_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
-const WRITE_BUFFER_SIZE: usize = 4 * 1024 * 1024; // 1 MB lock-free I/O buffer (low RAM, 1 Gbps+)
+const WRITE_BUFFER_SIZE: usize = 2 * 1024 * 1024; // 2 MB lock-free zero-copy I/O buffer
 
 pub struct DownloadManager {
     items: Arc<RwLock<Vec<DownloadItem>>>,
@@ -712,7 +712,14 @@ impl DownloadManager {
                     let sb = ctr.load(Ordering::Relaxed);
                     let sd = sb.saturating_sub(last_seg_bytes[i]);
                     last_seg_bytes[i] = sb;
-                    seg_speeds.push(sd as f64 / dt);
+                    let inst_seg = sd as f64 / dt;
+                    let prev_seg = item.segments.get(i).map(|s| s.speed_bps).unwrap_or(0.0);
+                    let smoothed = if prev_seg <= 1.0 {
+                        inst_seg
+                    } else {
+                        prev_seg * 0.65 + inst_seg * 0.35
+                    };
+                    seg_speeds.push(smoothed);
                 }
 
                 pool.sync_to_segments(&mut item.segments, &seg_speeds);
@@ -1363,7 +1370,7 @@ fn cleanup_part_files(part_path: &Path) {
     }
 }
 
-const DISK_WRITER_THREADS: usize = 4;
+const DISK_WRITER_THREADS: usize = 6;
 
 struct DiskWriterHandle {
     write_txs: Vec<tokio::sync::mpsc::Sender<(u64, Vec<u8>)>>,
@@ -1405,7 +1412,7 @@ mod crossbeam_dummy {
         pub fn push(&self, mut v: Vec<u8>) {
             v.clear();
             if let Ok(mut g) = self.q.lock() {
-                if g.len() < 24 {
+                if g.len() < 48 {
                     g.push_back(v);
                 }
             }
@@ -1457,7 +1464,7 @@ impl DiskWriterHandle {
         }
         drop(f0);
 
-        let recycle = Arc::new(crossbeam_dummy::RecycleQueue::new(32, WRITE_BUFFER_SIZE));
+        let recycle = Arc::new(crossbeam_dummy::RecycleQueue::new(40, WRITE_BUFFER_SIZE + 256 * 1024));
         let mut write_txs = Vec::with_capacity(DISK_WRITER_THREADS);
         let mut tasks = Vec::with_capacity(DISK_WRITER_THREADS);
 
@@ -1507,16 +1514,36 @@ impl DiskWriterHandle {
     }
 }
 
-#[derive(Clone, Debug)]
-struct WorkSlot {
-    start: u64,
-    end: u64,
-    cursor: u64,
-    state: SegmentState,
+use std::sync::atomic::AtomicU8;
+
+fn seg_state_to_u8(st: SegmentState) -> u8 {
+    match st {
+        SegmentState::Pending => 0,
+        SegmentState::Active => 1,
+        SegmentState::Completed => 2,
+        SegmentState::Failed => 3,
+    }
+}
+
+fn u8_to_seg_state(v: u8) -> SegmentState {
+    match v {
+        1 => SegmentState::Active,
+        2 => SegmentState::Completed,
+        3 => SegmentState::Failed,
+        _ => SegmentState::Pending,
+    }
+}
+
+struct AtomicWorkSlot {
+    start: AtomicU64,
+    end: AtomicU64,
+    cursor: AtomicU64,
+    state: AtomicU8,
 }
 
 struct WorkPool {
-    slots: std::sync::Mutex<Vec<WorkSlot>>,
+    slots: Vec<AtomicWorkSlot>,
+    steal_lock: std::sync::Mutex<()>,
 }
 
 impl WorkPool {
@@ -1530,67 +1557,79 @@ impl WorkPool {
                 } else {
                     s.state
                 };
-                WorkSlot {
-                    start: s.start,
-                    end: s.end,
-                    cursor,
-                    state,
+                AtomicWorkSlot {
+                    start: AtomicU64::new(s.start),
+                    end: AtomicU64::new(s.end),
+                    cursor: AtomicU64::new(cursor),
+                    state: AtomicU8::new(seg_state_to_u8(state)),
                 }
             })
             .collect();
         Self {
-            slots: std::sync::Mutex::new(slots),
+            slots,
+            steal_lock: std::sync::Mutex::new(()),
         }
     }
 
+    #[inline]
     fn current_range(&self, idx: usize) -> Option<(u64, u64)> {
-        let mut g = self.slots.lock().ok()?;
-        let s = g.get_mut(idx)?;
-        if s.cursor <= s.end {
-            s.state = SegmentState::Active;
-            Some((s.cursor, s.end))
+        let s = self.slots.get(idx)?;
+        let cur = s.cursor.load(Ordering::Acquire);
+        let end = s.end.load(Ordering::Acquire);
+        if cur <= end {
+            if s.state.load(Ordering::Relaxed) != 1 {
+                s.state.store(1, Ordering::Release);
+            }
+            Some((cur, end))
         } else {
-            s.state = SegmentState::Completed;
+            s.state.store(2, Ordering::Release);
             None
         }
     }
 
+    #[inline]
     fn claim_bytes(&self, idx: usize, max_bytes: u64) -> Option<(u64, u64)> {
-        let mut g = self.slots.lock().ok()?;
-        let s = g.get_mut(idx)?;
-        if s.cursor > s.end {
-            return None;
+        let s = self.slots.get(idx)?;
+        loop {
+            let end = s.end.load(Ordering::Acquire);
+            let cur = s.cursor.load(Ordering::Acquire);
+            if cur > end {
+                return None;
+            }
+            let avail = end - cur + 1;
+            let take = avail.min(max_bytes);
+            if s.cursor
+                .compare_exchange_weak(cur, cur + take, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                if cur + take > end {
+                    s.state.store(2, Ordering::Release);
+                }
+                return Some((cur, take));
+            }
         }
-        let avail = s.end - s.cursor + 1;
-        let take = avail.min(max_bytes);
-        let offset = s.cursor;
-        s.cursor += take;
-        if s.cursor > s.end {
-            s.state = SegmentState::Completed;
-        }
-        Some((offset, take))
     }
 
     fn set_state(&self, idx: usize, st: SegmentState) {
-        if let Ok(mut g) = self.slots.lock() {
-            if let Some(s) = g.get_mut(idx) {
-                s.state = st;
-            }
+        if let Some(s) = self.slots.get(idx) {
+            s.state.store(seg_state_to_u8(st), Ordering::Release);
         }
     }
 
     fn steal_next(&self, thief_idx: usize) -> Option<(u64, u64)> {
-        let mut g = self.slots.lock().ok()?;
+        let _guard = self.steal_lock.lock().ok()?;
         let mut best_idx: Option<usize> = None;
         let mut best_rem: u64 = 0;
 
-        for (i, s) in g.iter().enumerate() {
-            if i == thief_idx || s.state != SegmentState::Active {
+        for (i, s) in self.slots.iter().enumerate() {
+            if i == thief_idx || s.state.load(Ordering::Acquire) != 1 {
                 continue;
             }
-            if s.cursor <= s.end {
-                let rem = s.end - s.cursor + 1;
-                if rem >= 4 * 1024 * 1024 && rem > best_rem {
+            let cur = s.cursor.load(Ordering::Acquire);
+            let end = s.end.load(Ordering::Acquire);
+            if cur <= end {
+                let rem = end - cur + 1;
+                if rem >= 8 * 1024 * 1024 && rem > best_rem {
                     best_rem = rem;
                     best_idx = Some(i);
                 }
@@ -1598,31 +1637,42 @@ impl WorkPool {
         }
 
         let v_idx = best_idx?;
-        let mid = g[v_idx].cursor + best_rem / 2;
-        let old_end = g[v_idx].end;
-        g[v_idx].end = mid - 1;
+        let v = &self.slots[v_idx];
+        let v_cur = v.cursor.load(Ordering::Acquire);
+        let old_end = v.end.load(Ordering::Acquire);
+        if v_cur > old_end || (old_end - v_cur + 1) < 8 * 1024 * 1024 {
+            return None;
+        }
+        let mid = v_cur + (old_end - v_cur + 1) / 2;
+        v.end.store(mid - 1, Ordering::Release);
+        std::sync::atomic::fence(Ordering::SeqCst);
+        let check_cur = v.cursor.load(Ordering::Acquire);
+        if check_cur >= mid {
+            v.end.store(old_end, Ordering::Release);
+            return None;
+        }
 
-        g[thief_idx] = WorkSlot {
-            start: mid,
-            end: old_end,
-            cursor: mid,
-            state: SegmentState::Active,
-        };
+        let t = &self.slots[thief_idx];
+        t.start.store(mid, Ordering::Release);
+        t.end.store(old_end, Ordering::Release);
+        t.cursor.store(mid, Ordering::Release);
+        t.state.store(1, Ordering::Release);
         Some((mid, old_end))
     }
 
     fn sync_to_segments(&self, segments: &mut [SegmentInfo], speeds: &[f64]) {
-        if let Ok(g) = self.slots.lock() {
-            for (idx, seg) in segments.iter_mut().enumerate() {
-                if let Some(slot) = g.get(idx) {
-                    seg.start = slot.start;
-                    seg.end = slot.end;
-                    seg.downloaded = slot.cursor.saturating_sub(slot.start);
-                    seg.state = slot.state;
-                }
-                if let Some(spd) = speeds.get(idx) {
-                    seg.speed_bps = *spd;
-                }
+        for (idx, seg) in segments.iter_mut().enumerate() {
+            if let Some(slot) = self.slots.get(idx) {
+                let start = slot.start.load(Ordering::Relaxed);
+                let end = slot.end.load(Ordering::Relaxed);
+                let cur = slot.cursor.load(Ordering::Relaxed);
+                seg.start = start;
+                seg.end = end;
+                seg.downloaded = cur.saturating_sub(start);
+                seg.state = u8_to_seg_state(slot.state.load(Ordering::Relaxed));
+            }
+            if let Some(spd) = speeds.get(idx) {
+                seg.speed_bps = *spd;
             }
         }
     }
@@ -1676,9 +1726,9 @@ async fn run_work_stealing_worker(
 ) -> Result<(), String> {
     let ramp_delay_ms = match worker_idx {
         0..=7 => 0,
-        8..=15 => 150,
-        16..=23 => 350,
-        _ => 600,
+        8..=15 => 15,
+        16..=23 => 30,
+        _ => 45,
     };
     if ramp_delay_ms > 0 {
         tokio::select! {
@@ -1782,6 +1832,13 @@ impl FastStream {
         match self {
             FastStream::Plain(s) => s.read(buf).await,
             FastStream::Tls(s) => s.read(buf).await,
+        }
+    }
+
+    async fn read_buf_vec(&mut self, buf: &mut Vec<u8>) -> std::io::Result<usize> {
+        match self {
+            FastStream::Plain(s) => s.read_buf(buf).await,
+            FastStream::Tls(s) => s.read_buf(buf).await,
         }
     }
 
@@ -2014,7 +2071,6 @@ async fn download_range_fast(
         }
     }
 
-    let mut read_buf = vec![0u8; 2 * 1024 * 1024];
     let mut throttle_start = Instant::now();
     let mut throttle_bytes = 0u64;
 
@@ -2022,6 +2078,10 @@ async fn download_range_fast(
         if pool.current_range(worker_idx).is_none() {
             break;
         }
+        if buffer.capacity().saturating_sub(buffer.len()) < 64 * 1024 {
+            buffer.reserve(256 * 1024);
+        }
+        let prev_len = buffer.len();
         let n = tokio::select! {
             _ = token.cancelled() => {
                 if !buffer.is_empty() {
@@ -2030,7 +2090,7 @@ async fn download_range_fast(
                 }
                 return Ok(());
             }
-            res = fstream.read_buf(&mut read_buf) => {
+            res = fstream.read_buf_vec(&mut buffer) => {
                 res.map_err(|e| format!("Parça {worker_idx} akış hatası: {e}"))?
             }
         };
@@ -2050,15 +2110,19 @@ async fn download_range_fast(
         bytes_read_from_resp += n as u64;
 
         let Some((offset, take)) = pool.claim_bytes(worker_idx, n as u64) else {
+            buffer.truncate(prev_len);
             break;
         };
         if take == 0 {
+            buffer.truncate(prev_len);
             break;
         }
-        if buffer.is_empty() {
+        if prev_len == 0 {
             buf_offset = offset;
         }
-        buffer.extend_from_slice(&read_buf[..take as usize]);
+        if take < n as u64 {
+            buffer.truncate(prev_len + take as usize);
+        }
         total_ctr.fetch_add(take, Ordering::Relaxed);
         seg_ctr.fetch_add(take, Ordering::Relaxed);
         throttle_bytes += take;
@@ -2153,7 +2217,7 @@ async fn open_fast_stream(
     }
     .map_err(|e| format!("Parça {worker_idx} soket hatası: {e}"))?;
 
-    let _ = sock.set_recv_buffer_size(16 * 1024 * 1024);
+    let _ = sock.set_recv_buffer_size(2 * 1024 * 1024);
     let _ = sock.set_send_buffer_size(256 * 1024);
     let _ = sock.set_nodelay(true);
 

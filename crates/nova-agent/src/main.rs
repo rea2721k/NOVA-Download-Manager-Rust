@@ -3,9 +3,18 @@
 use nova_collector::LinkCollector;
 use nova_core::{QuickFolder, db_path, IpcRequest, IpcResponse, SqliteStore};
 use nova_engine::DownloadManager;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, MouseButton, TrayIconBuilder, TrayIconEvent};
+
+fn now_epoch_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
 
 fn acquire_single_instance() -> bool {
     // Check if an existing NOVA Agent instance is already serving the Named Pipe
@@ -103,18 +112,22 @@ fn main() {
         .build()
         .expect("Tokio runtime");
 
+    let last_ui_poll_ms = Arc::new(AtomicU64::new(0));
     let mgr_bg = Arc::clone(&manager);
     let col_bg = Arc::clone(&collector);
+    let poll_bg = Arc::clone(&last_ui_poll_ms);
     let _bg_handle = std::thread::spawn(move || {
         rt.block_on(async move {
             mgr_bg.schedule_queue().await;
 
             let m = Arc::clone(&mgr_bg);
             let c = Arc::clone(&col_bg);
+            let p = Arc::clone(&poll_bg);
             if nova_ipc::run_pipe_server(move |req| {
                 let m = Arc::clone(&m);
                 let c = Arc::clone(&c);
-                async move { handle_ipc(req, m, c).await }
+                let p = Arc::clone(&p);
+                async move { handle_ipc(req, m, c, p).await }
             })
             .await.is_err() { std::process::exit(0); }
         });
@@ -216,6 +229,7 @@ async fn handle_ipc(
     req: IpcRequest,
     mgr: Arc<DownloadManager>,
     collector: Arc<LinkCollector>,
+    last_ui_poll_ms: Arc<AtomicU64>,
 ) -> IpcResponse {
     match req {
         IpcRequest::Ping => IpcResponse::Pong {
@@ -223,6 +237,7 @@ async fn handle_ipc(
             active_count: mgr.active_count().await,
         },
         IpcRequest::ListDownloads => {
+            last_ui_poll_ms.store(now_epoch_ms(), Ordering::Relaxed);
             let (items, total_speed_bps) = mgr.list_downloads().await;
             IpcResponse::Downloads {
                 items,
@@ -249,7 +264,12 @@ async fn handle_ipc(
             )
             .await
         {
-            Ok(item) => IpcResponse::Enqueued { item },
+            Ok(item) => {
+                if auto_start && now_epoch_ms().saturating_sub(last_ui_poll_ms.load(Ordering::Relaxed)) > 2500 {
+                    let _ = nova_ipc::launch_ui_detached();
+                }
+                IpcResponse::Enqueued { item }
+            }
             Err(message) => IpcResponse::Error { message },
         },
         IpcRequest::EnqueueBatch {
@@ -261,7 +281,12 @@ async fn handle_ipc(
             .enqueue_batch(urls, destination_dir, connections, auto_start)
             .await
         {
-            Ok(count) => IpcResponse::BatchEnqueued { count },
+            Ok(count) => {
+                if auto_start && count > 0 && now_epoch_ms().saturating_sub(last_ui_poll_ms.load(Ordering::Relaxed)) > 2500 {
+                    let _ = nova_ipc::launch_ui_detached();
+                }
+                IpcResponse::BatchEnqueued { count }
+            }
             Err(message) => IpcResponse::Error { message },
         },
         IpcRequest::Pause { id } => {
