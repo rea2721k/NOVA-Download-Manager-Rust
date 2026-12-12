@@ -1,0 +1,16 @@
+[package]
+name = "nova-agent"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+nova-core = { path = "../nova-core", features = ["sqlite"] }
+nova-engine.workspace = true
+nova-collector.workspace = true
+nova-ipc.workspace = true
+tokio.workspace = true
+tray-icon.workspace = true
+winreg.workspace = true
+open.workspace = true
+windows-sys.workspace = true
+rfd.workspace = true
