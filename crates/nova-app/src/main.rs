@@ -3396,6 +3396,7 @@ impl eframe::App for DetailPopupApp {
         let mut should_close = false;
         let mut action_pause = false;
         let mut action_resume = false;
+        let mut action_stop = false;
         let speed_samples: Vec<f64> = self.speed_history.iter().copied().collect();
         let item_opt = self.item.clone();
 
@@ -3489,11 +3490,16 @@ impl eframe::App for DetailPopupApp {
                             if ui.button(tr(lang, "Kapat", "Close")).clicked() {
                                 should_close = true;
                             }
-                            if item.status == DownloadStatus::Downloading || item.status == DownloadStatus::Probing {
+                            if matches!(item.status, DownloadStatus::Downloading | DownloadStatus::Probing | DownloadStatus::Queued | DownloadStatus::Paused) {
+                                if ui.button(format!("⏹ {}", tr(lang, "Durdur", "Stop"))).clicked() {
+                                    action_stop = true;
+                                }
+                            }
+                            if item.status == DownloadStatus::Downloading || item.status == DownloadStatus::Probing || item.status == DownloadStatus::Queued {
                                 if ui.button(format!("⏸ {}", tr(lang, "Duraklat", "Pause"))).clicked() {
                                     action_pause = true;
                                 }
-                            } else if item.status == DownloadStatus::Paused || item.status == DownloadStatus::Failed {
+                            } else if item.status == DownloadStatus::Paused || item.status == DownloadStatus::Failed || item.status == DownloadStatus::Cancelled {
                                 if ui.button(format!("▶ {}", tr(lang, "Devam Et", "Resume"))).clicked() {
                                     action_resume = true;
                                 }
@@ -3547,8 +3553,8 @@ impl eframe::App for DetailPopupApp {
 
         if self.detail_parts_open != prev_parts {
             ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(Vec2::new(
-                540.0,
-                if self.detail_parts_open { 475.0 } else { 295.0 },
+                560.0,
+                if self.detail_parts_open { 535.0 } else { 345.0 },
             )));
         }
         if action_pause {
@@ -3556,6 +3562,10 @@ impl eframe::App for DetailPopupApp {
         }
         if action_resume {
             let _ = self.cmd_tx.send(WorkerCmd::Send(IpcRequest::Resume { id: self.target_id.clone() }));
+        }
+        if action_stop {
+            let _ = self.cmd_tx.send(WorkerCmd::Send(IpcRequest::Cancel { id: self.target_id.clone() }));
+            should_close = true;
         }
         if should_close {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -3570,7 +3580,7 @@ fn main() -> eframe::Result<()> {
             let auto_close = args.iter().any(|a| a == "--auto");
             let viewport = egui::ViewportBuilder::default()
                 .with_title("NOVA İndirme")
-                .with_inner_size([540.0, 295.0])
+                .with_inner_size([560.0, 345.0])
                 .with_resizable(false)
                 .with_active(true)
                 .with_icon(build_window_icon());
