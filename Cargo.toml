@@ -1,0 +1,63 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/nova-core",
+    "crates/nova-engine",
+    "crates/nova-collector",
+    "crates/nova-ipc",
+    "crates/nova-bridge",
+    "crates/nova-agent",
+    "crates/nova-app",
+    "crates/nova-installer",
+]
+
+[workspace.package]
+version = "2.4.4"
+edition = "2021"
+authors = ["NOVA Download Manager"]
+license = "MIT"
+
+[workspace.dependencies]
+nova-core = { path = "crates/nova-core" }
+nova-engine = { path = "crates/nova-engine" }
+nova-collector = { path = "crates/nova-collector" }
+nova-ipc = { path = "crates/nova-ipc" }
+
+tokio = { version = "1", features = ["full"] }
+tokio-util = { version = "0.7", features = ["rt"] }
+futures-util = "0.3"
+native-tls = "0.2"
+tokio-native-tls = "0.3"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "gzip", "brotli", "deflate"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+uuid = { version = "1", features = ["v4"] }
+chrono = { version = "0.4", features = ["serde"] }
+dirs = "5"
+url = "2"
+scraper = "0.20"
+aes-gcm = "0.10"
+pbkdf2 = { version = "0.12", features = ["hmac"] }
+sha2 = "0.10"
+hmac = "0.12"
+base64 = "0.22"
+bs58 = "0.5"
+flate2 = "1"
+eframe = { version = "0.31", default-features = false, features = ["default_fonts", "glow", "persistence"] }
+egui = "0.31"
+rfd = "0.15"
+tray-icon = "0.19"
+winreg = "0.52"
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_System_Threading", "Win32_Graphics_Dwm"] }
+zip = { version = "2", default-features = false, features = ["deflate"] }
+open = "5"
+winresource = "0.1"
+arboard = "3"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"
