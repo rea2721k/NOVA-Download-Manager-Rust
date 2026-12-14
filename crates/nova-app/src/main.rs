@@ -99,6 +99,7 @@ struct NovaApp {
 
     filter: NavFilter,
     search: String,
+    search_focus_req: bool,
     modal: ActiveModal,
     settings_tab: SettingsTab,
     selected_id: Option<String>,
@@ -194,6 +195,7 @@ impl NovaApp {
             settings: AppSettings::default(),
             filter: NavFilter::All,
             search: String::new(),
+            search_focus_req: false,
             modal: ActiveModal::None,
             settings_tab: SettingsTab::General,
             selected_id: None,
@@ -399,13 +401,27 @@ impl NovaApp {
             self.modal = ActiveModal::LinkCollector;
             return;
         }
+        if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::F)) {
+            self.search_focus_req = true;
+            return;
+        }
+        if ctx.input(|i| i.key_pressed(egui::Key::F5)) {
+            let _ = self.cmd_tx.send(WorkerCmd::Refresh);
+            self.toast = Some((
+                tr(self.settings.language, "Liste yenilendi.", "List refreshed.").to_string(),
+                false,
+                Instant::now(),
+            ));
+            return;
+        }
 
         if self.modal == ActiveModal::None && !ctx.wants_keyboard_input() {
             if ctx.input(|i| i.key_pressed(egui::Key::Delete)) {
+                let delete_file = ctx.input(|i| i.modifiers.shift);
                 if let Some(sel) = self.selected_item().cloned() {
                     let _ = self.cmd_tx.send(WorkerCmd::Send(IpcRequest::Remove {
                         id: sel.id,
-                        delete_file: false,
+                        delete_file,
                     }));
                     self.selected_id = None;
                 }
@@ -738,12 +754,16 @@ impl eframe::App for NovaApp {
                         }
                         let hint = tr(self.settings.language, "Dosya veya site ara...", "Search file or host...");
                         let search_w = (ui.available_width() * 0.24).clamp(125.0, 210.0);
-                        ui.add(
+                        let search_resp = ui.add(
                             egui::TextEdit::singleline(&mut self.search)
                                 .hint_text(hint)
                                 .desired_width(search_w)
                                 .margin(Margin::symmetric(12, 8)),
                         );
+                        if self.search_focus_req {
+                            search_resp.request_focus();
+                            self.search_focus_req = false;
+                        }
                     });
                 });
             });
@@ -877,6 +897,7 @@ impl eframe::App for NovaApp {
                 }
 
                 let active_count = self.items.iter().filter(|i| i.status.is_active()).count();
+                let queued_count = self.items.iter().filter(|i| i.status == DownloadStatus::Queued).count();
                 let done_count = self.items.iter().filter(|i| i.status == DownloadStatus::Completed).count();
                 let total_bytes: u64 = self.items.iter().map(|i| i.downloaded_bytes).sum();
 
@@ -891,6 +912,10 @@ impl eframe::App for NovaApp {
                     );
                     ui.label(RichText::new("|").color(theme::BORDER));
                     ui.label(RichText::new(format!("{}: {active_count}", tr(self.settings.language, "Aktif", "Active"))).size(11.5).color(theme::TEXT_PRIMARY));
+                    if queued_count > 0 {
+                        ui.label(RichText::new("|").color(theme::BORDER));
+                        ui.label(RichText::new(format!("{}: {queued_count}", tr(self.settings.language, "Bekleyen", "Queued"))).size(11.5).color(theme::WARNING));
+                    }
                     ui.label(RichText::new("|").color(theme::BORDER));
                     ui.label(RichText::new(format!("{}: {done_count}", tr(self.settings.language, "Tamamlanan", "Completed"))).size(11.5).color(theme::SUCCESS));
                     ui.label(RichText::new("|").color(theme::BORDER));
@@ -1006,16 +1031,27 @@ impl eframe::App for NovaApp {
                     .inner_margin(Margin::same(16)),
             )
             .show(ctx, |ui| {
-                if let Some((msg, is_err, _)) = &self.toast {
-                    let col = if *is_err { theme::DANGER } else { theme::SUCCESS };
+                if let Some((msg, is_err, _)) = self.toast.clone() {
+                    let col = if is_err { theme::DANGER } else { theme::SUCCESS };
+                    let mut dismiss_toast = false;
                     egui::Frame::new()
                         .fill(Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 28))
                         .stroke(Stroke::new(1.0f32, col))
                         .corner_radius(CornerRadius::same(7))
                         .inner_margin(Margin::symmetric(12, 7))
                         .show(ui, |ui| {
-                            ui.label(RichText::new(msg).color(col).strong().size(12.0));
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new(&msg).color(col).strong().size(12.0));
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    if ui.small_button("✕").clicked() {
+                                        dismiss_toast = true;
+                                    }
+                                });
+                            });
                         });
+                    if dismiss_toast {
+                        self.toast = None;
+                    }
                     ui.add_space(8.0);
                 }
 
@@ -1036,6 +1072,37 @@ impl eframe::App for NovaApp {
             });
 
         self.render_modals(ctx);
+
+        if ctx.input(|i| !i.raw.hovered_files.is_empty()) {
+            let screen = ctx.screen_rect();
+            let painter = ctx.layer_painter(egui::LayerId::new(
+                egui::Order::Foreground,
+                egui::Id::new("nova_drop_overlay"),
+            ));
+            painter.rect_filled(
+                screen,
+                CornerRadius::ZERO,
+                Color32::from_rgba_unmultiplied(10, 12, 18, 195),
+            );
+            let box_rect = screen.shrink(32.0);
+            painter.rect_stroke(
+                box_rect,
+                CornerRadius::same(16),
+                Stroke::new(2.5f32, theme::ACCENT_CYAN),
+                StrokeKind::Inside,
+            );
+            painter.text(
+                box_rect.center(),
+                egui::Align2::CENTER_CENTER,
+                tr(
+                    self.settings.language,
+                    "⬇  URL Listesi (.txt) veya Bağlantı Dosyasını Buraya Bırakın",
+                    "⬇  Drop URL List (.txt) or Link File Here",
+                ),
+                egui::FontId::proportional(18.0),
+                theme::ACCENT_CYAN,
+            );
+        }
     }
 }
 
@@ -3156,6 +3223,8 @@ struct DetailPopupApp {
     detail_tab: u8,
     detail_parts_open: bool,
     focus_frames: u8,
+    pinned: bool,
+    copied_at: Option<Instant>,
     last_poll: Instant,
     prev_title: String,
 }
@@ -3180,6 +3249,8 @@ impl DetailPopupApp {
             detail_tab: 0,
             detail_parts_open: true,
             focus_frames: 4,
+            pinned: false,
+            copied_at: None,
             last_poll: Instant::now(),
             prev_title: String::new(),
         }
@@ -3217,14 +3288,14 @@ impl eframe::App for DetailPopupApp {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(false));
                 ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
                 ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(Vec2::new(
-                    540.0,
-                    if self.detail_parts_open { 510.0 } else { 330.0 },
+                    560.0,
+                    if self.detail_parts_open { 560.0 } else { 360.0 },
                 )));
                 ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(egui::WindowLevel::AlwaysOnTop));
                 ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
             }
             self.focus_frames -= 1;
-            if self.focus_frames == 0 {
+            if self.focus_frames == 0 && !self.pinned {
                 ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(egui::WindowLevel::Normal));
             }
         }
@@ -3249,12 +3320,22 @@ impl eframe::App for DetailPopupApp {
         }
 
         let prev_parts = self.detail_parts_open;
-        let mut should_close = false;
+        let mut should_close = ctx.input(|i| i.key_pressed(egui::Key::Escape));
         let mut action_pause = false;
         let mut action_resume = false;
         let mut action_stop = false;
         let speed_samples: Vec<f64> = self.speed_history.iter().copied().collect();
         let item_opt = self.item.clone();
+
+        if !ctx.wants_keyboard_input() && ctx.input(|i| i.key_pressed(egui::Key::Space)) {
+            if let Some(ref item) = item_opt {
+                if matches!(item.status, DownloadStatus::Downloading | DownloadStatus::Probing | DownloadStatus::Queued) {
+                    action_pause = true;
+                } else if matches!(item.status, DownloadStatus::Paused | DownloadStatus::Failed | DownloadStatus::Cancelled) {
+                    action_resume = true;
+                }
+            }
+        }
 
         egui::CentralPanel::default()
             .frame(
@@ -3271,6 +3352,33 @@ impl eframe::App for DetailPopupApp {
                         if widgets::segmented_tab_pill(ui, tr(lang, "Ayarlar", "Settings"), self.detail_tab == 1).clicked() {
                             self.detail_tab = 1;
                         }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let pin_lbl = if self.pinned {
+                                tr(lang, "📌 Sabit", "📌 Pinned")
+                            } else {
+                                tr(lang, "📌 Sabitle", "📌 Pin")
+                            };
+                            let pin_btn = egui::Button::new(
+                                RichText::new(pin_lbl)
+                                    .size(11.0)
+                                    .color(if self.pinned { theme::ACCENT_CYAN } else { theme::TEXT_SECONDARY }),
+                            )
+                            .fill(if self.pinned { theme::BG_ACTIVE } else { theme::BG_CARD })
+                            .stroke(Stroke::new(1.0f32, if self.pinned { theme::ACCENT_CYAN } else { theme::BORDER }))
+                            .corner_radius(CornerRadius::same(6));
+                            if ui.add(pin_btn).clicked() {
+                                self.pinned = !self.pinned;
+                                ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(if self.pinned {
+                                    egui::WindowLevel::AlwaysOnTop
+                                } else {
+                                    egui::WindowLevel::Normal
+                                }));
+                            }
+                            ui.checkbox(
+                                &mut self.auto_close,
+                                RichText::new(tr(lang, "Bitince Kapat", "Auto-close")).size(11.0).color(theme::TEXT_SECONDARY),
+                            );
+                        });
                     });
                     ui.add_space(8.0);
 
@@ -3285,6 +3393,7 @@ impl eframe::App for DetailPopupApp {
                                 let status_str = item.status.label(lang);
                                 let eta_str = format_eta(item.eta_seconds);
                                 let size_str = item.total_bytes.map(format_bytes).unwrap_or_else(|| "—".to_string());
+                                let dl_str = format!("{} ({:.1}%)", format_bytes(item.downloaded_bytes), item.progress() * 100.0);
 
                                 egui::Grid::new("standalone_detail_info_grid")
                                     .num_columns(2)
@@ -3294,7 +3403,7 @@ impl eframe::App for DetailPopupApp {
                                             (tr(lang, "Ad:", "Name:"), item.file_name.clone(), theme::TEXT_PRIMARY),
                                             (tr(lang, "Durum:", "Status:"), status_str.to_string(), theme::TEXT_PRIMARY),
                                             (tr(lang, "Boyut:", "Size:"), size_str, theme::TEXT_PRIMARY),
-                                            (tr(lang, "İndirilen:", "Downloaded:"), format_bytes(item.downloaded_bytes), theme::TEXT_PRIMARY),
+                                            (tr(lang, "İndirilen:", "Downloaded:"), dl_str, theme::TEXT_PRIMARY),
                                             (tr(lang, "Hız:", "Speed:"), format_speed(item.speed_bps), theme::ACCENT_CYAN),
                                             (tr(lang, "Bağlantılar:", "Connections:"), format!("{}x", item.connections), theme::TEXT_PRIMARY),
                                             (tr(lang, "Kalan Süre:", "Remaining Time:"), eta_str, theme::TEXT_PRIMARY),
@@ -3314,19 +3423,47 @@ impl eframe::App for DetailPopupApp {
                                             ui.end_row();
                                         }
                                     });
+                                if item.status == DownloadStatus::Failed {
+                                    if let Some(ref err) = item.error_message {
+                                        if !err.trim().is_empty() {
+                                            ui.add_space(6.0);
+                                            egui::Frame::new()
+                                                .fill(Color32::from_rgba_unmultiplied(theme::DANGER.r(), theme::DANGER.g(), theme::DANGER.b(), 28))
+                                                .stroke(Stroke::new(1.0f32, theme::DANGER))
+                                                .corner_radius(CornerRadius::same(6))
+                                                .inner_margin(Margin::symmetric(8, 5))
+                                                .show(ui, |ui| {
+                                                    ui.add(egui::Label::new(RichText::new(format!("⚠ {err}")).size(11.5).color(theme::DANGER)).wrap());
+                                                });
+                                        }
+                                    }
+                                }
                                 ui.add_space(6.0);
                                 widgets::draw_sparkline(ui, &speed_samples, 36.0);
                             } else {
                                 ui.label(RichText::new(tr(lang, "Bağlantı Adresi:", "URL:")).size(11.5).color(theme::TEXT_MUTED));
                                 ui.horizontal(|ui| {
                                     let mut u = item.url.clone();
-                                    ui.add(egui::TextEdit::singleline(&mut u).desired_width((ui.available_width() - 42.0).max(200.0)));
+                                    ui.add(egui::TextEdit::singleline(&mut u).desired_width((ui.available_width() - 52.0).max(200.0)));
                                     if ui.button("📋").clicked() {
                                         ui.ctx().copy_text(item.url.clone());
+                                        self.copied_at = Some(Instant::now());
                                     }
                                 });
+                                if let Some(t) = self.copied_at {
+                                    if t.elapsed().as_secs_f32() < 2.0 {
+                                        ui.label(RichText::new(tr(lang, "✓ Adres panoya kopyalandı", "✓ URL copied to clipboard")).size(11.0).color(theme::SUCCESS));
+                                    }
+                                }
                                 ui.add_space(6.0);
-                                ui.label(RichText::new(format!("{}: {}", tr(lang, "Kayıt Yolu", "Destination"), item.destination_dir)).size(11.5).color(theme::TEXT_SECONDARY));
+                                ui.horizontal(|ui| {
+                                    ui.add(egui::Label::new(RichText::new(format!("{}: {}", tr(lang, "Kayıt Yolu", "Destination"), item.destination_dir)).size(11.5).color(theme::TEXT_SECONDARY)).wrap());
+                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                        if ui.small_button(format!("📂 {}", tr(lang, "Klasörü Aç", "Open Folder"))).clicked() {
+                                            let _ = open::that(&item.destination_dir);
+                                        }
+                                    });
+                                });
                                 ui.add_space(6.0);
                                 widgets::draw_sparkline(ui, &speed_samples, 56.0);
                             }
@@ -3338,7 +3475,14 @@ impl eframe::App for DetailPopupApp {
                         DownloadStatus::Failed => Some(theme::DANGER),
                         _ => None,
                     };
-                    widgets::draw_progress_bar(ui, item.progress(), 10.0, prog_col);
+                    ui.horizontal(|ui| {
+                        let pct_str = format!("{:.1}%", item.progress() * 100.0);
+                        ui.add_sized([(ui.available_width() - 54.0).max(160.0), 12.0], |ui: &mut egui::Ui| {
+                            widgets::draw_progress_bar(ui, item.progress(), 10.0, prog_col);
+                            ui.response()
+                        });
+                        ui.label(RichText::new(pct_str).size(12.0).strong().color(theme::TEXT_PRIMARY));
+                    });
 
                     ui.add_space(10.0);
                     ui.horizontal(|ui| {
@@ -3385,13 +3529,15 @@ impl eframe::App for DetailPopupApp {
                             .corner_radius(CornerRadius::same(8))
                             .inner_margin(Margin::same(8))
                             .show(ui, |ui| {
-                                egui::ScrollArea::vertical().max_height(130.0).show(ui, |ui| {
+                                let scroll_h = ui.available_height().max(110.0);
+                                egui::ScrollArea::vertical().max_height(scroll_h).show(ui, |ui| {
                                     egui::Grid::new("standalone_detail_parts_table")
-                                        .num_columns(5)
-                                        .spacing([14.0, 4.0])
+                                        .num_columns(6)
+                                        .spacing([12.0, 4.0])
                                         .show(ui, |ui| {
                                             ui.label(RichText::new("#").size(11.5).strong().color(theme::TEXT_MUTED));
                                             ui.label(RichText::new(tr(lang, "Durum", "Status")).size(11.5).strong().color(theme::TEXT_MUTED));
+                                            ui.label(RichText::new(tr(lang, "Hız", "Speed")).size(11.5).strong().color(theme::TEXT_MUTED));
                                             ui.label(RichText::new(tr(lang, "İndirilen", "Downloaded")).size(11.5).strong().color(theme::TEXT_MUTED));
                                             ui.label(RichText::new(tr(lang, "Toplam", "Total")).size(11.5).strong().color(theme::TEXT_MUTED));
                                             ui.label(RichText::new(tr(lang, "İlerleme", "Progress")).size(11.5).strong().color(theme::TEXT_MUTED));
@@ -3412,11 +3558,13 @@ impl eframe::App for DetailPopupApp {
                                                 } else {
                                                     0.0
                                                 };
+                                                let spd_col = if seg.speed_bps > 1.0 { theme::ACCENT_CYAN } else { theme::TEXT_MUTED };
                                                 ui.label(RichText::new(format!("{}", seg.index + 1)).size(11.5).color(theme::TEXT_SECONDARY));
                                                 ui.label(RichText::new(st_txt).size(11.5).color(st_col));
+                                                ui.label(RichText::new(format_speed(seg.speed_bps)).size(11.5).color(spd_col));
                                                 ui.label(RichText::new(format_bytes(seg.downloaded)).size(11.5).color(theme::TEXT_PRIMARY));
                                                 ui.label(RichText::new(format_bytes(total_seg)).size(11.5).color(theme::TEXT_SECONDARY));
-                                                ui.add_sized([88.0, 8.0], |ui: &mut egui::Ui| {
+                                                ui.add_sized([80.0, 8.0], |ui: &mut egui::Ui| {
                                                     widgets::draw_progress_bar(ui, seg_pct, 6.0, Some(st_col));
                                                     ui.response()
                                                 });
@@ -3427,14 +3575,17 @@ impl eframe::App for DetailPopupApp {
                             });
                     }
                 } else {
-                    ui.label(tr(lang, "Bağlanıyor...", "Connecting..."));
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(tr(lang, "Bağlanıyor...", "Connecting..."));
+                    });
                 }
             });
 
         if self.detail_parts_open != prev_parts {
             ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(Vec2::new(
-                540.0,
-                if self.detail_parts_open { 510.0 } else { 330.0 },
+                560.0,
+                if self.detail_parts_open { 560.0 } else { 360.0 },
             )));
         }
         if action_pause {
@@ -3460,7 +3611,7 @@ fn main() -> eframe::Result<()> {
             let auto_close = args.iter().any(|a| a == "--auto");
             let viewport = egui::ViewportBuilder::default()
                 .with_title("NOVA İndirme")
-                .with_inner_size([540.0, 510.0])
+                .with_inner_size([560.0, 560.0])
                 .with_min_inner_size([460.0, 320.0])
                 .with_max_inner_size([860.0, 760.0])
                 .with_maximized(false)
@@ -3498,40 +3649,6 @@ fn main() -> eframe::Result<()> {
         Box::new(|cc| Ok(Box::new(NovaApp::new(cc)))),
     )
 }
-
-fn open_browser_url(browser: &str, url: &str) {
-    let local_app = std::env::var("LOCALAPPDATA").unwrap_or_default();
-    let candidates: Vec<std::path::PathBuf> = match browser {
-        "chrome" => vec![
-            std::path::PathBuf::from(r"C:\Program Files\Google\Chrome\Application\chrome.exe"),
-            std::path::PathBuf::from(r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe"),
-            std::path::PathBuf::from(&local_app).join(r"Google\Chrome\Application\chrome.exe"),
-        ],
-        "msedge" => vec![
-            std::path::PathBuf::from(r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"),
-            std::path::PathBuf::from(r"C:\Program Files\Microsoft\Edge\Application\msedge.exe"),
-        ],
-        "brave" => vec![
-            std::path::PathBuf::from(r"C:\Program Files\BraveSoftware\Brave-Browser\Application\brave.exe"),
-            std::path::PathBuf::from(&local_app).join(r"BraveSoftware\Brave-Browser\Application\brave.exe"),
-        ],
-        "firefox" => vec![
-            std::path::PathBuf::from(r"C:\Program Files\Mozilla Firefox\firefox.exe"),
-            std::path::PathBuf::from(r"C:\Program Files (x86)\Mozilla Firefox\firefox.exe"),
-        ],
-        _ => Vec::new(),
-    };
-
-    for exe in candidates {
-        if exe.exists() && std::process::Command::new(&exe).arg(url).spawn().is_ok() {
-            return;
-        }
-    }
-    let _ = std::process::Command::new("cmd")
-        .args(["/C", "start", "", browser, url])
-        .spawn();
-}
-
 
 fn tr<'a>(lang: AppLang, tr_text: &'a str, en_text: &'a str) -> &'a str {
     match lang {

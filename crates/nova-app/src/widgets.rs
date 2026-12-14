@@ -509,6 +509,25 @@ pub fn draw_sparkline(ui: &mut Ui, samples: &[f64], height: f32) {
         let t = i as f32 / (pts.len() - 1).max(1) as f32;
         p.line_segment([win[0], win[1]], Stroke::new(1.8f32, gradient_accent(t)));
     }
+
+    if height >= 28.0 {
+        if let Some(&raw_max) = samples.iter().max_by(|a, b| a.total_cmp(b)) {
+            if raw_max > 1.0 {
+                p.text(
+                    Pos2::new(inner.max.x - 2.0, inner.min.y + 1.0),
+                    egui::Align2::RIGHT_TOP,
+                    format!("Peak: {}", nova_core::format_speed(raw_max)),
+                    egui::FontId::proportional(9.5),
+                    Color32::from_rgba_unmultiplied(
+                        theme::ACCENT_CYAN.r(),
+                        theme::ACCENT_CYAN.g(),
+                        theme::ACCENT_CYAN.b(),
+                        210,
+                    ),
+                );
+            }
+        }
+    }
 }
 
 pub fn primary_button(ui: &mut Ui, label: &str) -> egui::Response {
