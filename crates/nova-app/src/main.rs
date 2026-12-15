@@ -2579,9 +2579,7 @@ impl NovaApp {
                 let firefox_path = base.join("firefox");
                 let chrome_ready = chrome_path.join("manifest.json").exists();
                 let firefox_ready = firefox_path.join("manifest.json").exists();
-                if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-                    open = false;
-                }
+                let mut close_after = ctx.input(|i| i.key_pressed(egui::Key::Escape));
 
                 egui::Window::new(tr(lang, "Tarayıcı Eklentileri Kurulumu", "Browser Extensions Setup"))
                     .open(&mut open)
@@ -2754,11 +2752,11 @@ impl NovaApp {
                         ui.add_space(6.0);
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if ui.button(tr(lang, "Kapat", "Close")).clicked() {
-                                open = false;
+                                close_after = true;
                             }
                         });
                     });
-                if !open {
+                if !open || close_after {
                     self.modal = ActiveModal::None;
                 }
             }
