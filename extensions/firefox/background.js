@@ -87,7 +87,8 @@ async function runFastQueue(links, sendToNova = false) {
       finalStatus = `NOVA'ya aktarıldı (${bridgeRes.queuedCount})`;
       await appendLog(`NOVA Batch kuyruğuna ${bridgeRes.queuedCount} bağlantı eklendi.`, 'ok');
     } else {
-      await appendLog(`NOVA aktarım hatası: ${bridgeRes?.message || 'Bağlantı yok'}`, 'err');
+      finalStatus = 'NOVA ajanı kapalı';
+      await appendLog(`NOVA aktarım hatası: ${bridgeRes?.message || "NOVA arka plan ajanı yanıt vermedi — önce NOVA'yı başlatın."}`, 'err');
     }
   }
 

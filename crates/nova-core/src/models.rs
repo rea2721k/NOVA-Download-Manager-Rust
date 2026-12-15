@@ -274,7 +274,17 @@ pub fn sanitize_filename(name: &str) -> String {
         .collect();
     let trimmed = cleaned.trim().trim_matches('.');
     if trimmed.is_empty() {
-        "download.bin".to_string()
+        return "download.bin".to_string();
+    }
+    let stem = trimmed.split('.').next().unwrap_or("").to_ascii_uppercase();
+    let reserved = matches!(
+        stem.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL"
+            | "COM1" | "COM2" | "COM3" | "COM4" | "COM5" | "COM6" | "COM7" | "COM8" | "COM9"
+            | "LPT1" | "LPT2" | "LPT3" | "LPT4" | "LPT5" | "LPT6" | "LPT7" | "LPT8" | "LPT9"
+    );
+    if reserved {
+        format!("_{trimmed}")
     } else {
         trimmed.to_string()
     }
@@ -303,15 +313,23 @@ pub fn format_speed(bps: f64) -> String {
 }
 
 pub fn format_eta(seconds: Option<u64>) -> String {
+    format_eta_lang(seconds, AppLang::Tr)
+}
+
+pub fn format_eta_lang(seconds: Option<u64>, lang: AppLang) -> String {
     let Some(s) = seconds else {
         return "-".to_string();
     };
+    let (s_u, m_u, h_u) = match lang {
+        AppLang::Tr => ("sn", "dk", "sa"),
+        AppLang::En => ("s", "m", "h"),
+    };
     if s < 60 {
-        format!("{} sn", s)
+        format!("{} {}", s, s_u)
     } else if s < 3600 {
-        format!("{} dk {:02} sn", s / 60, s % 60)
+        format!("{} {} {:02} {}", s / 60, m_u, s % 60, s_u)
     } else {
-        format!("{} sa {:02} dk", s / 3600, (s % 3600) / 60)
+        format!("{} {} {:02} {}", s / 3600, h_u, (s % 3600) / 60, m_u)
     }
 }
 

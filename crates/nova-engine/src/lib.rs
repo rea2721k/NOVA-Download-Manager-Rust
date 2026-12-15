@@ -44,7 +44,7 @@ pub struct DownloadManager {
     settings: Arc<RwLock<AppSettings>>,
     store: Arc<SqliteStore>,
     tokens: Arc<Mutex<HashMap<String, CancellationToken>>>,
-    client: Client,
+    client: RwLock<Client>,
     shutdown_flag: Arc<AtomicBool>,
     host_profiles: Arc<RwLock<HashMap<String, HostProfile>>>,
 }
@@ -60,7 +60,7 @@ impl DownloadManager {
             settings: Arc::new(RwLock::new(initial_settings)),
             store,
             tokens: Arc::new(Mutex::new(HashMap::new())),
-            client,
+            client: RwLock::new(client),
             shutdown_flag: Arc::new(AtomicBool::new(false)),
             host_profiles: Arc::new(RwLock::new(HashMap::new())),
         });
@@ -145,6 +145,9 @@ impl DownloadManager {
         let proxy_trim = new_settings.proxy_url.trim();
         if !proxy_trim.is_empty() && reqwest::Proxy::all(proxy_trim).is_err() {
             return Err("Geçersiz proxy adresi (ör. http://127.0.0.1:8080 veya socks5://127.0.0.1:1080)".to_string());
+        }
+        if let Ok(new_client) = build_http_client(&new_settings) {
+            *self.client.write().await = new_client;
         }
         self.store.save_settings(&new_settings)?;
         *self.settings.write().await = new_settings;
@@ -522,7 +525,10 @@ impl DownloadManager {
         };
 
         let settings_snap = self.settings.read().await.clone();
-        let client = build_http_client(&settings_snap).unwrap_or_else(|_| self.client.clone());
+        let client = match build_http_client(&settings_snap) {
+            Ok(c) => c,
+            Err(_) => self.client.read().await.clone(),
+        };
         let dl_client = build_download_client(&settings_snap).unwrap_or_else(|_| client.clone());
         let max_retries = settings_snap.max_retries;
         let speed_limit_bps = settings_snap.speed_limit_kbps.saturating_mul(1024);

@@ -7,7 +7,7 @@ mod widgets;
 use eframe::egui;
 use egui::{Color32, CornerRadius, Margin, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Vec2};
 use nova_core::{
-    data_dir, format_bytes, format_eta, format_speed, install_dir, AppLang, AppSettings, CollectedLink,
+    data_dir, format_bytes, format_eta_lang, format_speed, install_dir, AppLang, AppSettings, CollectedLink,
     DownloadItem, DownloadStatus, FileCategory, IpcRequest, IpcResponse, PostDownloadAction, SegmentState,
 };
 use std::collections::{HashSet, VecDeque};
@@ -39,6 +39,7 @@ enum ActiveModal {
     Settings,
     RefreshUrl,
     HashCheck,
+    Shortcuts,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -48,6 +49,7 @@ enum SortCol {
     Size,
     Status,
     Speed,
+    Eta,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -405,6 +407,10 @@ impl NovaApp {
             self.search_focus_req = true;
             return;
         }
+        if ctx.input(|i| i.key_pressed(egui::Key::F1)) {
+            self.modal = ActiveModal::Shortcuts;
+            return;
+        }
         if ctx.input(|i| i.key_pressed(egui::Key::F5)) {
             let _ = self.cmd_tx.send(WorkerCmd::Refresh);
             self.toast = Some((
@@ -440,6 +446,14 @@ impl NovaApp {
                             .send(WorkerCmd::Send(IpcRequest::Pause { id: sel.id }));
                     }
                 }
+            } else if ctx.input(|i| i.key_pressed(egui::Key::Enter)) {
+                if let Some(sel) = self.selected_item().cloned() {
+                    if sel.status == DownloadStatus::Completed {
+                        let _ = open::that(sel.full_path());
+                    } else {
+                        let _ = nova_ipc::launch_detail_detached(&sel.id, false);
+                    }
+                }
             }
         }
     }
@@ -465,8 +479,9 @@ impl NovaApp {
         }
         let lower = trimmed.to_ascii_lowercase();
         let looks_downloadable = [
-            ".zip", ".rar", ".7z", ".iso", ".exe", ".msi", ".mp4", ".mkv", ".pdf",
+            ".zip", ".rar", ".7z", ".tar", ".gz", ".xz", ".iso", ".exe", ".msi", ".apk", ".bin", ".dmg", ".mp4", ".mkv", ".pdf",
             "fuckingfast.co", "pixeldrain.com", "gofile.io", "mediafire.com", "buzzheavier.com",
+            "1fichier.com", "mega.nz", "krakenfiles.com", "vikingfile.com", "qiwi.gg", "datanodes.to", "ddownload.com", "rapidgator.net",
         ]
         .iter()
         .any(|k| lower.contains(k));
@@ -749,8 +764,29 @@ impl eframe::App for NovaApp {
                                 let _ = self.cmd_tx.send(WorkerCmd::InstallUpdate(url.clone()));
                             }
                         }
-                        if !self.search.is_empty() && ui.small_button("✕").on_hover_text("Aramayı Temizle / Clear Search").clicked() {
-                            self.search.clear();
+                        if ui
+                            .add(
+                                egui::Button::new(RichText::new("?").size(12.0).strong().color(theme::TEXT_SECONDARY))
+                                    .fill(theme::BG_CARD_ELEVATED)
+                                    .stroke(Stroke::new(1.0f32, theme::BORDER))
+                                    .corner_radius(CornerRadius::same(8))
+                                    .min_size(Vec2::new(28.0, 32.0)),
+                            )
+                            .on_hover_text(tr(lang, "Klavye Kısayolları (F1)", "Keyboard Shortcuts (F1)"))
+                            .clicked()
+                        {
+                            self.modal = ActiveModal::Shortcuts;
+                        }
+                        if !self.search.is_empty() {
+                            if ui.small_button("✕").on_hover_text("Aramayı Temizle / Clear Search").clicked() {
+                                self.search.clear();
+                            }
+                            let matched_cnt = self.filtered_items().len();
+                            ui.label(
+                                RichText::new(format!("{}/{}", matched_cnt, self.items.len()))
+                                    .size(11.0)
+                                    .color(theme::ACCENT_CYAN),
+                            );
                         }
                         let hint = tr(self.settings.language, "Dosya veya site ara...", "Search file or host...");
                         let search_w = (ui.available_width() * 0.24).clamp(125.0, 210.0);
@@ -833,6 +869,43 @@ impl eframe::App for NovaApp {
                                 .clicked()
                             {
                                 let _ = open::that(&sel.destination_dir);
+                            }
+                            if sel.status == DownloadStatus::Completed {
+                                if ui
+                                    .add(
+                                        egui::Button::new(RichText::new(tr(lang, "▶ Dosyayı Aç", "▶ Open File")).size(11.5).color(theme::SUCCESS))
+                                            .fill(theme::BG_CARD_ELEVATED)
+                                            .stroke(Stroke::new(1.0f32, theme::SUCCESS))
+                                            .corner_radius(CornerRadius::same(7)),
+                                    )
+                                    .clicked()
+                                {
+                                    let _ = open::that(sel.full_path());
+                                }
+                            } else if matches!(sel.status, DownloadStatus::Paused | DownloadStatus::Failed | DownloadStatus::Cancelled) {
+                                if ui
+                                    .add(
+                                        egui::Button::new(RichText::new(tr(lang, "▶ Devam Et", "▶ Resume")).size(11.5).color(theme::SUCCESS))
+                                            .fill(theme::BG_CARD_ELEVATED)
+                                            .stroke(Stroke::new(1.0f32, theme::BORDER))
+                                            .corner_radius(CornerRadius::same(7)),
+                                    )
+                                    .clicked()
+                                {
+                                    let _ = self.cmd_tx.send(WorkerCmd::Send(IpcRequest::Resume { id: sel.id.clone() }));
+                                }
+                            } else {
+                                if ui
+                                    .add(
+                                        egui::Button::new(RichText::new(tr(lang, "⏸ Duraklat", "⏸ Pause")).size(11.5).color(theme::WARNING))
+                                            .fill(theme::BG_CARD_ELEVATED)
+                                            .stroke(Stroke::new(1.0f32, theme::BORDER))
+                                            .corner_radius(CornerRadius::same(7)),
+                                    )
+                                    .clicked()
+                                {
+                                    let _ = self.cmd_tx.send(WorkerCmd::Send(IpcRequest::Pause { id: sel.id.clone() }));
+                                }
                             }
                         });
                     });
@@ -943,16 +1016,18 @@ impl eframe::App for NovaApp {
                             0 => tr(self.settings.language, "Hız: Limitsiz", "Speed: Unlimited"),
                             5120 => tr(self.settings.language, "Hız: 5 MB/s", "Speed: 5 MB/s"),
                             10240 => tr(self.settings.language, "Hız: 10 MB/s", "Speed: 10 MB/s"),
+                            25600 => tr(self.settings.language, "Hız: 25 MB/s", "Speed: 25 MB/s"),
                             _ => tr(self.settings.language, "Hız: Sınırlı", "Speed: Limited"),
                         };
                         if ui
                             .small_button(limit_label)
-                            .on_hover_text(tr(self.settings.language, "Hız limitini hızlıca değiştir (Limitsiz → 5 MB/s → 10 MB/s)", "Cycle speed limit (Unlimited → 5 MB/s → 10 MB/s)"))
+                            .on_hover_text(tr(self.settings.language, "Hız limitini değiştir (Limitsiz → 5 → 10 → 25 MB/s)", "Cycle speed limit (Unlimited → 5 → 10 → 25 MB/s)"))
                             .clicked()
                         {
                             self.settings.speed_limit_kbps = match self.settings.speed_limit_kbps {
                                 0 => 5120,
                                 5120 => 10240,
+                                10240 => 25600,
                                 _ => 0,
                             };
                             let _ = self.cmd_tx.send(WorkerCmd::Send(IpcRequest::UpdateSettings {
@@ -1173,6 +1248,26 @@ impl NovaApp {
                             }
                         }
 
+                        let failed_ids: Vec<String> = self
+                            .items
+                            .iter()
+                            .filter(|i| i.status == DownloadStatus::Failed)
+                            .map(|i| i.id.clone())
+                            .collect();
+                        if !failed_ids.is_empty()
+                            && ui
+                                .small_button(format!(
+                                    "↻ {} ({})",
+                                    tr(self.settings.language, "Hatalıları Yeniden Dene", "Retry Failed"),
+                                    failed_ids.len()
+                                ))
+                                .on_hover_text(tr(self.settings.language, "Hatalı tüm indirmeleri yeniden başlat", "Retry all failed downloads"))
+                                .clicked()
+                        {
+                            for fid in failed_ids {
+                                let _ = self.cmd_tx.send(WorkerCmd::Send(IpcRequest::Resume { id: fid }));
+                            }
+                        }
                         if ui
                             .small_button(tr(self.settings.language, "Tamamlananları Temizle", "Clear Completed"))
                             .on_hover_text(tr(self.settings.language, "Biten ve iptal edilen kayıtları kaldır", "Remove completed and cancelled items"))
@@ -1294,6 +1389,10 @@ impl NovaApp {
                 let ord = a.speed_bps.partial_cmp(&b.speed_bps).unwrap_or(std::cmp::Ordering::Equal);
                 if self.sort_asc { ord } else { ord.reverse() }
             }),
+            SortCol::Eta => sorted_rows.sort_by(|a, b| {
+                let ord = a.eta_seconds.unwrap_or(u64::MAX).cmp(&b.eta_seconds.unwrap_or(u64::MAX));
+                if self.sort_asc { ord } else { ord.reverse() }
+            }),
         }
         let rows = &sorted_rows;
 
@@ -1318,7 +1417,7 @@ impl NovaApp {
             (tr(lang, "Boyut", "Size"), w_size, Some(SortCol::Size)),
             (tr(lang, "Durum & İlerleme", "Status & Progress"), w_status, Some(SortCol::Status)),
             (tr(lang, "Aktarım Hızı", "Speed"), w_speed, Some(SortCol::Speed)),
-            (tr(lang, "Kalan Süre", "ETA"), w_eta, None),
+            (tr(lang, "Kalan Süre", "ETA"), w_eta, Some(SortCol::Eta)),
             (tr(lang, "Parça", "Segs"), w_conns, None),
             (tr(lang, "İşlemler", "Actions"), w_actions, None),
         ];
@@ -1499,7 +1598,14 @@ impl NovaApp {
                     );
                     cx += w_name;
 
-                    let size_txt = item.total_bytes.map(format_bytes).unwrap_or_else(|| "-".to_string());
+                    let size_txt = match item.total_bytes {
+                        Some(tot) if item.status != DownloadStatus::Completed && item.downloaded_bytes > 0 => {
+                            format!("{}/{}", format_bytes(item.downloaded_bytes), format_bytes(tot))
+                        }
+                        Some(tot) => format_bytes(tot),
+                        None if item.downloaded_bytes > 0 => format_bytes(item.downloaded_bytes),
+                        None => "-".to_string(),
+                    };
                     rp.text(
                         Pos2::new(cx, cy),
                         egui::Align2::LEFT_CENTER,
@@ -1525,7 +1631,8 @@ impl NovaApp {
                         _ => Some(status_col),
                     };
                     widgets::draw_gradient_progress_bar_in_rect(&rp, bar_rect, prog, bar_override);
-                    let status_label = format!("{} ({:.0}%)", item.status.label(lang), prog * 100.0);
+                    let status_prefix = if item.status == DownloadStatus::Failed { "⚠ " } else { "" };
+                    let status_label = format!("{}{} ({:.0}%)", status_prefix, item.status.label(lang), prog * 100.0);
                     rp.text(
                         Pos2::new(cx, cy - 7.0),
                         egui::Align2::LEFT_CENTER,
@@ -1551,7 +1658,7 @@ impl NovaApp {
                     rp.text(
                         Pos2::new(cx, cy),
                         egui::Align2::LEFT_CENTER,
-                        format_eta(item.eta_seconds),
+                        format_eta_lang(item.eta_seconds, lang),
                         egui::FontId::proportional(11.5),
                         theme::TEXT_SECONDARY,
                     );
@@ -1562,7 +1669,11 @@ impl NovaApp {
                         egui::Align2::LEFT_CENTER,
                         format!("{}x", item.connections),
                         egui::FontId::proportional(11.5),
-                        theme::TEXT_SECONDARY,
+                        if !item.supports_ranges && item.total_bytes.is_some() {
+                            theme::WARNING
+                        } else {
+                            theme::TEXT_SECONDARY
+                        },
                     );
                     cx += w_conns;
 
@@ -1576,21 +1687,26 @@ impl NovaApp {
                         item.status,
                         DownloadStatus::Paused | DownloadStatus::Failed | DownloadStatus::Cancelled
                     );
-                    if item.status != DownloadStatus::Completed {
-                        if is_paused_or_err {
-                            if widgets::icon_tile_button(&mut act_ui, ToolbarIcon::Resume, theme::SUCCESS, 28.0, true)
-                                .on_hover_text(tr(lang, "Devam Et", "Resume"))
-                                .clicked()
-                            {
-                                let _ = self.cmd_tx.send(WorkerCmd::Send(IpcRequest::Resume { id: item.id.clone() }));
-                            }
-                        } else {
-                            if widgets::icon_tile_button(&mut act_ui, ToolbarIcon::Pause, theme::WARNING, 28.0, true)
-                                .on_hover_text(tr(lang, "Duraklat", "Pause"))
-                                .clicked()
-                            {
-                                let _ = self.cmd_tx.send(WorkerCmd::Send(IpcRequest::Pause { id: item.id.clone() }));
-                            }
+                    if item.status == DownloadStatus::Completed {
+                        if widgets::icon_tile_button(&mut act_ui, ToolbarIcon::Resume, theme::SUCCESS, 28.0, true)
+                            .on_hover_text(tr(lang, "Dosyayı Aç", "Open File"))
+                            .clicked()
+                        {
+                            let _ = open::that(item.full_path());
+                        }
+                    } else if is_paused_or_err {
+                        if widgets::icon_tile_button(&mut act_ui, ToolbarIcon::Resume, theme::SUCCESS, 28.0, true)
+                            .on_hover_text(tr(lang, "Devam Et", "Resume"))
+                            .clicked()
+                        {
+                            let _ = self.cmd_tx.send(WorkerCmd::Send(IpcRequest::Resume { id: item.id.clone() }));
+                        }
+                    } else {
+                        if widgets::icon_tile_button(&mut act_ui, ToolbarIcon::Pause, theme::WARNING, 28.0, true)
+                            .on_hover_text(tr(lang, "Duraklat", "Pause"))
+                            .clicked()
+                        {
+                            let _ = self.cmd_tx.send(WorkerCmd::Send(IpcRequest::Pause { id: item.id.clone() }));
                         }
                     }
                     if widgets::icon_tile_button(&mut act_ui, ToolbarIcon::Settings, theme::PURPLE, 28.0, true)
@@ -1675,6 +1791,17 @@ impl NovaApp {
                         if ui.button(tr(self.settings.language, "Klasörü Aç", "Open Folder")).clicked() {
                             let _ = open::that(&item.destination_dir);
                             ui.close_menu();
+                        }
+                        if let Some(ref err_msg) = item.error_message {
+                            if ui.button(tr(lang, "Hata Mesajını Kopyala", "Copy Error Message")).clicked() {
+                                ui.ctx().copy_text(err_msg.clone());
+                                self.toast = Some((
+                                    tr(lang, "Hata mesajı panoya kopyalandı.", "Error message copied to clipboard.").into(),
+                                    false,
+                                    Instant::now(),
+                                ));
+                                ui.close_menu();
+                            }
                         }
 
                         if ui.button(tr(lang, "İndirme Adresini Yenile...", "Refresh Download URL...")).clicked() {
@@ -1793,12 +1920,33 @@ impl NovaApp {
                                     }
                                 });
 
-                                ui.add_space(6.0);
+                                ui.add_space(4.0);
+                                let dir_ok = !self.add_dir.trim().is_empty() && std::path::Path::new(self.add_dir.trim()).exists();
+                                ui.label(
+                                    RichText::new(if dir_ok {
+                                        tr(lang, "✓ Hedef klasör hazır", "✓ Destination folder ready")
+                                    } else {
+                                        tr(lang, "⚠ Yeni klasör oluşturulacak", "⚠ Folder will be created")
+                                    })
+                                    .size(10.5)
+                                    .color(if dir_ok { theme::SUCCESS } else { theme::WARNING }),
+                                );
+                                ui.add_space(4.0);
                                 ui.add(
                                     egui::TextEdit::singleline(&mut self.add_name)
                                         .hint_text(tr(lang, "Dosya adı (otomatik algılanır)", "File name (auto-detected)"))
                                         .desired_width(395.0),
                                 );
+                                let trimmed_u = self.add_url.trim();
+                                let url_valid = trimmed_u.starts_with("http://") || trimmed_u.starts_with("https://");
+                                if !trimmed_u.is_empty() && !url_valid {
+                                    ui.add_space(3.0);
+                                    ui.label(
+                                        RichText::new(tr(lang, "⚠ Geçerli bir http:// veya https:// adresi girin", "⚠ Enter a valid http:// or https:// URL"))
+                                            .size(11.0)
+                                            .color(theme::DANGER),
+                                    );
+                                }
                             });
 
                             ui.add_space(10.0);
@@ -2036,12 +2184,18 @@ impl NovaApp {
                                 }
                             };
 
-                            if ui.add_sized([84.0, 32.0], egui::Button::new(tr(lang, "Ekle", "Add"))).clicked() {
-                                enqueue_with_start(self, false);
-                            }
-                            if widgets::gradient_outline_button(ui, tr(lang, "İndir", "Download"), Vec2::new(112.0, 32.0)).clicked() || url_submitted {
-                                enqueue_with_start(self, true);
-                            }
+                            let trimmed_u = self.add_url.trim();
+                            let url_valid = trimmed_u.starts_with("http://") || trimmed_u.starts_with("https://");
+                            ui.add_enabled_ui(url_valid, |ui| {
+                                if ui.add_sized([84.0, 32.0], egui::Button::new(tr(lang, "Ekle", "Add"))).clicked() {
+                                    enqueue_with_start(self, false);
+                                }
+                                if widgets::gradient_outline_button(ui, tr(lang, "İndir", "Download"), Vec2::new(112.0, 32.0)).clicked()
+                                    || (url_submitted && url_valid)
+                                {
+                                    enqueue_with_start(self, true);
+                                }
+                            });
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                 if ui.add_sized([84.0, 32.0], egui::Button::new(tr(lang, "İptal", "Cancel"))).clicked() {
                                     self.add_folder_dropdown = 0;
@@ -2074,6 +2228,21 @@ impl NovaApp {
                                     .color(theme::TEXT_SECONDARY),
                             );
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if !extracted.is_empty() && ui.small_button(tr(lang, "Tekrarları Temizle", "Deduplicate")).clicked() {
+                                    let mut seen = HashSet::new();
+                                    let uniq: Vec<String> = extracted.iter().filter(|u| seen.insert((*u).clone())).cloned().collect();
+                                    self.batch_text = uniq.join("\n");
+                                }
+                                if ui.small_button(tr(lang, "Panodan Yapıştır", "Paste")).clicked() {
+                                    if let Ok(mut cb) = arboard::Clipboard::new() {
+                                        if let Ok(txt) = cb.get_text() {
+                                            if !self.batch_text.trim().is_empty() && !self.batch_text.ends_with('\n') {
+                                                self.batch_text.push('\n');
+                                            }
+                                            self.batch_text.push_str(&txt);
+                                        }
+                                    }
+                                }
                                 ui.label(
                                     RichText::new(format!("{} {}", extracted.len(), tr(lang, "geçerli URL", "valid URLs")))
                                         .size(12.0)
@@ -2178,10 +2347,17 @@ impl NovaApp {
                             let url_resp = ui.add(
                                 egui::TextEdit::singleline(&mut self.collector_url)
                                     .hint_text("https://...")
-                                    .desired_width(520.0),
+                                    .desired_width(455.0),
                             );
                             if url_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                                 self.start_collector_search();
+                            }
+                            if ui.button("📋").on_hover_text(tr(lang, "Panodan yapıştır", "Paste from clipboard")).clicked() {
+                                if let Ok(mut cb) = arboard::Clipboard::new() {
+                                    if let Ok(txt) = cb.get_text() {
+                                        self.collector_url = txt.trim().to_string();
+                                    }
+                                }
                             }
                             let btn_lbl = if self.collector_busy { tr(lang, "Çözülüyor...", "Extracting...") } else { tr(lang, "Bağlantıları Bul", "Find Links") };
                             if widgets::primary_button(ui, btn_lbl).clicked() && !self.collector_busy {
@@ -2219,11 +2395,28 @@ impl NovaApp {
 
                         if !self.collector_links.is_empty() {
                             ui.add_space(6.0);
-                            ui.add(
-                                egui::TextEdit::singleline(&mut self.collector_filter)
-                                    .hint_text(tr(lang, "Bulunan linklerde filtrele (ör. .part01, mediafire, pdf)...", "Filter extracted links (e.g. .part01, mediafire, pdf)..."))
-                                    .desired_width(f32::INFINITY),
-                            );
+                            ui.horizontal(|ui| {
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.collector_filter)
+                                        .hint_text(tr(lang, "Bulunan linklerde filtrele (ör. .part01, mediafire, pdf)...", "Filter extracted links (e.g. .part01, mediafire, pdf)..."))
+                                        .desired_width(460.0),
+                                );
+                                if ui.small_button(tr(lang, "Filtrelenenleri Seç", "Select Filtered")).clicked() {
+                                    let fq = self.collector_filter.trim().to_ascii_lowercase();
+                                    for l in &mut self.collector_links {
+                                        l.selected = fq.is_empty()
+                                            || l.file_name.to_ascii_lowercase().contains(&fq)
+                                            || l.url.to_ascii_lowercase().contains(&fq)
+                                            || l.host.to_ascii_lowercase().contains(&fq);
+                                    }
+                                }
+                                if ui.small_button(tr(lang, "Temizle", "Clear")).clicked() {
+                                    self.collector_links.clear();
+                                    self.collector_title = None;
+                                    self.collector_error = None;
+                                    self.collector_searched = false;
+                                }
+                            });
                         } else if self.collector_searched && !self.collector_busy && self.collector_error.is_none() {
                             ui.add_space(8.0);
                             ui.label(
@@ -2287,6 +2480,22 @@ impl NovaApp {
                             if ui.button(tr(lang, "Seçimi Kaldır", "Deselect All")).clicked() {
                                 for l in &mut self.collector_links {
                                     l.selected = false;
+                                }
+                            }
+                            if ui.button(tr(lang, "Seçilenleri Kopyala", "Copy Selected")).clicked() {
+                                let urls: Vec<String> = self
+                                    .collector_links
+                                    .iter()
+                                    .filter(|l| l.selected)
+                                    .map(|l| l.url.clone())
+                                    .collect();
+                                if !urls.is_empty() {
+                                    ctx.copy_text(urls.join("\n"));
+                                    self.toast = Some((
+                                        format!("{} URL {}", urls.len(), tr(lang, "panoya kopyalandı.", "copied to clipboard.")),
+                                        false,
+                                        Instant::now(),
+                                    ));
                                 }
                             }
                             let dl_lbl = format!("{} ({selected_count})", tr(lang, "Seçilenleri İndir", "Download Selected"));
@@ -2529,7 +2738,7 @@ impl NovaApp {
                                             ui.add_space(6.0);
                                             ui.horizontal(|ui| {
                                                 ui.label(tr(lang, "Arayüz Ölçeği:", "UI Scale:"));
-                                                for (val, lbl) in [(0.85f32, "%85"), (1.0, "%100"), (1.15, "%115"), (1.25, "%125")] {
+                                                for (val, lbl) in [(0.85f32, "%85"), (1.0, "%100"), (1.10, "%110"), (1.15, "%115"), (1.25, "%125")] {
                                                     if ui.selectable_label((self.settings.ui_scale - val).abs() < 0.02, lbl).clicked() {
                                                         self.settings.ui_scale = val;
                                                     }
@@ -2564,6 +2773,12 @@ impl NovaApp {
                                                     ui.label(RichText::new(current_app_tag()).size(11.0).color(theme::TEXT_MUTED));
                                                 });
                                             });
+                                            ui.add_space(4.0);
+                                            ui.label(
+                                                RichText::new(format!("{}: {}", tr(lang, "Veritabanı", "Database"), nova_core::db_path().display()))
+                                                    .size(10.5)
+                                                    .color(theme::TEXT_MUTED),
+                                            );
                                         });
                                     }
                                     SettingsTab::ConnectionSpeed => {
@@ -2605,6 +2820,12 @@ impl NovaApp {
                                                 }
                                                 if ui.small_button("10 MB/s").clicked() {
                                                     self.settings.speed_limit_kbps = 10240;
+                                                }
+                                                if ui.small_button("25 MB/s").clicked() {
+                                                    self.settings.speed_limit_kbps = 25600;
+                                                }
+                                                if ui.small_button("50 MB/s").clicked() {
+                                                    self.settings.speed_limit_kbps = 51200;
                                                 }
                                             });
                                         });
@@ -2661,6 +2882,12 @@ impl NovaApp {
                                                 }
                                                 if ui.button(tr(lang, "Veri & Ayar Klasörünü Aç", "Open Data & Settings Folder")).clicked() {
                                                     let _ = open::that(data_dir());
+                                                }
+                                                if ui.button(tr(lang, "Ayarları JSON Kopyala", "Copy Settings JSON")).clicked() {
+                                                    if let Ok(json_s) = serde_json::to_string_pretty(&self.settings) {
+                                                        ctx.copy_text(json_s);
+                                                        self.toast = Some((tr(lang, "Ayarlar JSON olarak panoya kopyalandı.", "Settings copied as JSON.").into(), false, Instant::now()));
+                                                    }
                                                 }
                                             });
                                         });
@@ -2791,6 +3018,50 @@ impl NovaApp {
                                 }
                             }
                             if ui.button(tr(lang, "Kapat", "Close")).clicked() {
+                                close_after = true;
+                            }
+                        });
+                    });
+                if !open || close_after {
+                    self.modal = ActiveModal::None;
+                }
+            }
+            ActiveModal::Shortcuts => {
+                let mut open = true;
+                let lang = self.settings.language;
+                let mut close_after = false;
+                egui::Window::new(tr(lang, "Klavye Kısayolları", "Keyboard Shortcuts"))
+                    .open(&mut open)
+                    .collapsible(false)
+                    .resizable(false)
+                    .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+                    .default_width(440.0)
+                    .show(ctx, |ui| {
+                        egui::Grid::new("nova_shortcuts_grid")
+                            .num_columns(2)
+                            .spacing([28.0, 8.0])
+                            .show(ui, |ui| {
+                                let shortcuts = [
+                                    ("Ctrl + N", tr(lang, "Yeni URL İndirmesi Ekle", "Add New URL Download")),
+                                    ("Ctrl + B", tr(lang, "Toplu URL Ekle", "Batch Add URLs")),
+                                    ("Ctrl + L", tr(lang, "Link Collector Aç", "Open Link Collector")),
+                                    ("Ctrl + F", tr(lang, "Arama Kutusuna Odaklan", "Focus Search Box")),
+                                    ("F5", tr(lang, "İndirme Listesini Yenile", "Refresh Download List")),
+                                    ("F1", tr(lang, "Bu Kısayol Penceresini Aç", "Open Shortcuts Help")),
+                                    ("Space", tr(lang, "Seçili İndirmeyi Duraklat / Devam Et", "Pause / Resume Selected")),
+                                    ("Delete", tr(lang, "Seçili Kaydı Listeden Kaldır", "Remove Selected from List")),
+                                    ("Shift + Delete", tr(lang, "Seçili Kaydı Diskten ve Listeden Sil", "Delete Selected from Disk")),
+                                    ("Esc", tr(lang, "Açık Pencereyi / Popup'ı Kapat", "Close Active Modal / Popup")),
+                                ];
+                                for (k, desc) in shortcuts {
+                                    ui.label(RichText::new(k).strong().size(12.0).color(theme::ACCENT_CYAN));
+                                    ui.label(RichText::new(desc).size(12.0).color(theme::TEXT_PRIMARY));
+                                    ui.end_row();
+                                }
+                            });
+                        ui.add_space(12.0);
+                        ui.horizontal(|ui| {
+                            if widgets::primary_button(ui, tr(lang, "Kapat", "Close")).clicked() {
                                 close_after = true;
                             }
                         });
@@ -3391,9 +3662,13 @@ impl eframe::App for DetailPopupApp {
                             ui.set_min_width(ui.available_width());
                             if self.detail_tab == 0 {
                                 let status_str = item.status.label(lang);
-                                let eta_str = format_eta(item.eta_seconds);
+                                let eta_str = format_eta_lang(item.eta_seconds, lang);
                                 let size_str = item.total_bytes.map(format_bytes).unwrap_or_else(|| "—".to_string());
-                                let dl_str = format!("{} ({:.1}%)", format_bytes(item.downloaded_bytes), item.progress() * 100.0);
+                                let rem_part = item
+                                    .total_bytes
+                                    .map(|t| format!(" • {}: {}", tr(lang, "Kalan", "Left"), format_bytes(t.saturating_sub(item.downloaded_bytes))))
+                                    .unwrap_or_default();
+                                let dl_str = format!("{} ({:.1}%){}", format_bytes(item.downloaded_bytes), item.progress() * 100.0, rem_part);
 
                                 egui::Grid::new("standalone_detail_info_grid")
                                     .num_columns(2)
@@ -3401,6 +3676,7 @@ impl eframe::App for DetailPopupApp {
                                     .show(ui, |ui| {
                                         let rows = [
                                             (tr(lang, "Ad:", "Name:"), item.file_name.clone(), theme::TEXT_PRIMARY),
+                                            (tr(lang, "Kaynak:", "Host:"), item.source_host.clone(), theme::TEXT_SECONDARY),
                                             (tr(lang, "Durum:", "Status:"), status_str.to_string(), theme::TEXT_PRIMARY),
                                             (tr(lang, "Boyut:", "Size:"), size_str, theme::TEXT_PRIMARY),
                                             (tr(lang, "İndirilen:", "Downloaded:"), dl_str, theme::TEXT_PRIMARY),
@@ -3512,7 +3788,12 @@ impl eframe::App for DetailPopupApp {
                                     action_pause = true;
                                 }
                             } else if item.status == DownloadStatus::Paused || item.status == DownloadStatus::Failed || item.status == DownloadStatus::Cancelled {
-                                if ui.button(format!("▶ {}", tr(lang, "Devam Et", "Resume"))).clicked() {
+                                let res_lbl = if item.status == DownloadStatus::Failed {
+                                    format!("↻ {}", tr(lang, "Tekrar Dene", "Retry"))
+                                } else {
+                                    format!("▶ {}", tr(lang, "Devam Et", "Resume"))
+                                };
+                                if ui.button(res_lbl).clicked() {
                                     action_resume = true;
                                 }
                             }
@@ -3521,6 +3802,23 @@ impl eframe::App for DetailPopupApp {
 
                     if self.detail_parts_open {
                         ui.add_space(8.0);
+                        let active_segs = item.segments.iter().filter(|s| s.state == SegmentState::Active).count();
+                        let done_segs = item.segments.iter().filter(|s| s.state == SegmentState::Completed).count();
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(format!(
+                                    "{}: {}  •  {}: {} / {}",
+                                    tr(lang, "Aktif Parça", "Active"),
+                                    active_segs,
+                                    tr(lang, "Tamamlanan", "Done"),
+                                    done_segs,
+                                    item.segments.len()
+                                ))
+                                .size(11.0)
+                                .color(theme::TEXT_SECONDARY),
+                            );
+                        });
+                        ui.add_space(3.0);
                         widgets::draw_mini_segments(ui, &item.segments);
                         ui.add_space(6.0);
                         egui::Frame::new()

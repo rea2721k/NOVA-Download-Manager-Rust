@@ -492,3 +492,12 @@ document.getElementById('browserBtn').addEventListener('click', async () => {
   await chrome.runtime.sendMessage({ type: 'novaBypassBrowserDownload', url: dlUrl });
   window.close();
 });
+
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape') {
+    window.close();
+  } else if (e.key === 'Enter' && e.target.tagName !== 'SELECT' && e.target.tagName !== 'BUTTON') {
+    e.preventDefault();
+    submitDownload(true);
+  }
+});

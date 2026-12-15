@@ -88,7 +88,15 @@
     reposition();
     window.addEventListener('scroll', reposition, { passive: true });
     window.addEventListener('resize', reposition, { passive: true });
-    setInterval(reposition, 1500);
+    const repoTimer = setInterval(() => {
+      if (!document.contains(video) || !document.contains(host)) {
+        clearInterval(repoTimer);
+        window.removeEventListener('scroll', reposition);
+        window.removeEventListener('resize', reposition);
+        return;
+      }
+      reposition();
+    }, 1500);
   }
 
   function scanVideos() {
@@ -98,7 +106,8 @@
 
   function scanProtectorLinks() {
     const h = location.hostname.toLowerCase();
-    if (!h.includes('keeplinks.') && !h.includes('filecrypt.')) return;
+    const isMirrorOrPaste = h.includes('keeplinks.') || h.includes('filecrypt.') || h.includes('rentry.') || h.includes('paste.ee') || h.includes('pastebin.com') || h.includes('justpaste.it');
+    if (!isMirrorOrPaste) return;
     if (document.getElementById('nova-protector-bar')) return;
 
     const knownHosts = [

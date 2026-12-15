@@ -40,6 +40,14 @@ function updateConnectionBadge(connected) {
   connBadge.textContent = connected ? 'NOVA Bağlı' : 'NOVA Kapalı';
   connBadge.className = 'conn-badge ' + (connected ? 'conn-ok' : 'conn-err');
 }
+connBadge.style.cursor = 'pointer';
+connBadge.title = 'Bağlantıyı Yeniden Kontrol Et';
+connBadge.addEventListener('click', () => {
+  connBadge.textContent = 'Kontrol...';
+  chrome.runtime.sendMessage({ action: 'PING_NOVA' }, (res) => {
+    updateConnectionBadge(!!(res && (res.agentConnected ?? res.desktopConnected)));
+  });
+});
 
 function updateSelectionUI() {
   const total = scannedLinks.length;
