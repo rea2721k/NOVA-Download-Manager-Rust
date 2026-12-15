@@ -492,6 +492,17 @@ pub fn draw_sparkline(ui: &mut Ui, samples: &[f64], height: f32) {
     if samples.len() < 2 {
         return;
     }
+    let has_data = samples.iter().any(|&v| v > 1.0);
+    if !has_data {
+        p.text(
+            rect.center(),
+            egui::Align2::CENTER_CENTER,
+            "0 B/s",
+            egui::FontId::proportional(9.5),
+            theme::TEXT_MUTED,
+        );
+        return;
+    }
 
     let max_val = samples.iter().copied().fold(1024.0f64, f64::max);
     let inner = rect.shrink(5.0);
@@ -579,9 +590,9 @@ pub fn icon_tile_button(
     p.rect_stroke(rect, CornerRadius::same(8), Stroke::new(1.0, border_col), StrokeKind::Inside);
 
     let icon_col = if !enabled {
-        Color32::from_rgba_unmultiplied(100, 100, 118, 110)
+        Color32::from_rgba_unmultiplied(126, 128, 148, 150)
     } else {
-        lerp_color(accent, Color32::WHITE, hover_t * 0.22)
+        lerp_color(accent, Color32::WHITE, hover_t * 0.28)
     };
     draw_toolbar_icon(p, rect.center(), icon, icon_col);
     resp

@@ -1,5 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod tray_rgba;
+
 use nova_collector::LinkCollector;
 use nova_core::{QuickFolder, db_path, IpcRequest, IpcResponse, SqliteStore};
 use nova_engine::DownloadManager;
@@ -59,43 +61,12 @@ fn set_startup_enabled(enabled: bool) {
 fn set_startup_enabled(_enabled: bool) {}
 
 fn build_tray_icon() -> Icon {
-    let w = 32u32;
-    let h = 32u32;
-    let mut rgba = vec![0u8; (w * h * 4) as usize];
-
-    for y in 0..h {
-        for x in 0..w {
-            let idx = ((y * w + x) * 4) as usize;
-            let dx = x as f32 - 15.5;
-            let dy = y as f32 - 15.5;
-            let dist = (dx * dx + dy * dy).sqrt();
-            if dist <= 14.5 {
-                let is_ring = dist >= 12.6;
-                if is_ring {
-                    rgba[idx] = 6;
-                    rgba[idx + 1] = 182;
-                    rgba[idx + 2] = 212;
-                    rgba[idx + 3] = 255;
-                } else {
-                    rgba[idx] = 17;
-                    rgba[idx + 1] = 27;
-                    rgba[idx + 2] = 48;
-                    rgba[idx + 3] = 255;
-                }
-
-                let in_stem = (14..=17).contains(&x) && (8..=18).contains(&y);
-                let in_head = y >= 15 && y <= 23 && (dx.abs() <= (23.5 - y as f32));
-                if in_stem || in_head {
-                    rgba[idx] = if in_stem { 255 } else { 56 };
-                    rgba[idx + 1] = if in_stem { 255 } else { 189 };
-                    rgba[idx + 2] = if in_stem { 255 } else { 248 };
-                    rgba[idx + 3] = 255;
-                }
-            }
-        }
-    }
-
-    Icon::from_rgba(rgba, w, h).expect("tray icon rgba")
+    Icon::from_rgba(
+        tray_rgba::TRAY_RGBA.to_vec(),
+        tray_rgba::TRAY_SIZE,
+        tray_rgba::TRAY_SIZE,
+    )
+    .expect("tray icon rgba")
 }
 
 fn main() {

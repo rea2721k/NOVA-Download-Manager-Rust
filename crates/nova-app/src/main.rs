@@ -1088,12 +1088,20 @@ impl eframe::App for NovaApp {
                                     .size(11.0)
                                     .color(theme::TEXT_SECONDARY),
                             );
-                            ui.label(
-                                RichText::new(concat!("NOVA v", env!("CARGO_PKG_VERSION"), " • Turbo"))
-                                    .size(11.5)
-                                    .strong()
-                                    .color(theme::ACCENT_CYAN),
-                            );
+                            ui.horizontal(|ui| {
+                                let (dot_r, _) = ui.allocate_exact_size(Vec2::splat(7.0), Sense::hover());
+                                ui.painter().circle_filled(
+                                    dot_r.center(),
+                                    3.5,
+                                    if self.agent_connected { theme::SUCCESS } else { theme::DANGER },
+                                );
+                                ui.label(
+                                    RichText::new(concat!("NOVA v", env!("CARGO_PKG_VERSION"), " • Turbo"))
+                                        .size(11.5)
+                                        .strong()
+                                        .color(theme::ACCENT_CYAN),
+                                );
+                            });
                         });
                 });
             });
@@ -1311,6 +1319,7 @@ impl NovaApp {
             .corner_radius(CornerRadius::same(7))
             .inner_margin(Margin::symmetric(12, 6))
             .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
                 ui.horizontal(|ui| {
                     ui.label(RichText::new(tr(lang, "Hız:", "Speed:")).size(11.5).color(theme::TEXT_SECONDARY));
                     ui.label(RichText::new(format_speed(self.total_speed)).size(11.5).strong().color(theme::ACCENT_CYAN));
@@ -1322,6 +1331,11 @@ impl NovaApp {
                     ui.label(RichText::new(format!("{}: {}x Turbo", tr(lang, "Motor", "Engine"), self.settings.default_connections)).size(11.5).color(theme::ACCENT_GLOW));
                     ui.label(RichText::new("•").color(theme::BORDER));
                     ui.label(RichText::new(format!("Limit: {limit_label}")).size(11.5).color(theme::TEXT_SECONDARY));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.small_button(tr(lang, "📊 Özeti Göster", "📊 Show Summary")).clicked() {
+                            self.show_kpi_cards = true;
+                        }
+                    });
                 });
             });
     }
@@ -1494,18 +1508,38 @@ impl NovaApp {
                         );
                         ui.add_space(18.0);
                         ui.horizontal(|ui| {
-                            let btn_row_w = 430.0;
+                            let btn_w = 148.0;
+                            let btn_h = 36.0;
+                            let btn_row_w = btn_w * 3.0 + 20.0;
                             let pad = ((ui.available_width() - btn_row_w) / 2.0).max(0.0);
                             ui.add_space(pad);
-                            if widgets::primary_button(ui, tr(lang, "+ Yeni İndirme", "+ New Download")).clicked() {
+                            if widgets::gradient_outline_button(ui, tr(lang, "+ Yeni İndirme", "+ New Download"), Vec2::new(btn_w, btn_h)).clicked() {
                                 self.modal = ActiveModal::AddUrl;
                             }
-                            ui.add_space(6.0);
-                            if ui.button(tr(lang, "Link Collector", "Link Collector")).clicked() {
+                            ui.add_space(10.0);
+                            if ui
+                                .add(
+                                    egui::Button::new(RichText::new(tr(lang, "Link Collector", "Link Collector")).size(12.5).strong().color(theme::TEXT_PRIMARY))
+                                        .min_size(Vec2::new(btn_w, btn_h))
+                                        .fill(theme::BG_CARD_ELEVATED)
+                                        .stroke(Stroke::new(1.0f32, theme::BORDER))
+                                        .corner_radius(CornerRadius::same(8)),
+                                )
+                                .clicked()
+                            {
                                 self.modal = ActiveModal::LinkCollector;
                             }
-                            ui.add_space(6.0);
-                            if ui.button(tr(lang, "Tarayıcı Eklentisi", "Browser Extension")).clicked() {
+                            ui.add_space(10.0);
+                            if ui
+                                .add(
+                                    egui::Button::new(RichText::new(tr(lang, "Tarayıcı Eklentisi", "Browser Extension")).size(12.5).strong().color(theme::TEXT_PRIMARY))
+                                        .min_size(Vec2::new(btn_w, btn_h))
+                                        .fill(theme::BG_CARD_ELEVATED)
+                                        .stroke(Stroke::new(1.0f32, theme::BORDER))
+                                        .corner_radius(CornerRadius::same(8)),
+                                )
+                                .clicked()
+                            {
                                 self.modal = ActiveModal::Extensions;
                             }
                         });
@@ -1541,6 +1575,8 @@ impl NovaApp {
                     };
                     let border_col = if is_sel {
                         theme::ACCENT_BLUE
+                    } else if item.status == DownloadStatus::Downloading {
+                        Color32::from_rgba_unmultiplied(86, 204, 242, 95)
                     } else {
                         theme::BORDER_SUBTLE
                     };

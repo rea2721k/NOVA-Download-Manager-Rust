@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "NOVA Download Manager Connector",
-  "version": "2.10.0",
+  "version": "2.11.0",
   "description": "Sayfadaki indirme bağlantılarını tarar, çözümler ve NOVA Download Manager masaüstü uygulamasına aktarır.",
   "permissions": [
     "activeTab",
