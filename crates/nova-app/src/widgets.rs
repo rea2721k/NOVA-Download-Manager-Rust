@@ -132,7 +132,15 @@ pub fn draw_progress_bar(ui: &mut Ui, progress: f32, height: f32, override_col: 
 
 /// Signature ABDM dark button with Cyan -> Purple gradient outline
 pub fn gradient_outline_button(ui: &mut Ui, label: &str, min_size: Vec2) -> egui::Response {
-    let (rect, resp) = ui.allocate_exact_size(min_size, Sense::click());
+    let text_galley = ui.painter().layout_no_wrap(
+        label.to_string(),
+        egui::FontId::proportional(12.5),
+        theme::TEXT_PRIMARY,
+    );
+    let target_size = Vec2::new(min_size.x.max(text_galley.size().x + 28.0), min_size.y);
+    let (rect, resp) = ui
+        .allocate_exact_size(target_size, Sense::click());
+    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
     let hovered = resp.hovered();
     let pressed = resp.is_pointer_button_down_on();
     let p = ui.painter();

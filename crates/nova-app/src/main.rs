@@ -2252,6 +2252,7 @@ impl NovaApp {
                 egui::Window::new(tr(lang, "Toplu URL Ekle", "Batch Add URLs"))
                     .open(&mut open)
                     .collapsible(false)
+                    .resizable(false)
                     .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
                     .default_width(600.0)
                     .max_width(600.0)
@@ -2370,6 +2371,7 @@ impl NovaApp {
                 egui::Window::new(tr(lang, "Link Collector & PrivateBin Çözücü", "Link Collector & PrivateBin Extractor"))
                     .open(&mut open)
                     .collapsible(false)
+                    .resizable(false)
                     .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
                     .default_width(700.0)
                     .max_width(700.0)
@@ -2575,86 +2577,167 @@ impl NovaApp {
                 let base = install_dir().join("extensions");
                 let chrome_path = base.join("chromium");
                 let firefox_path = base.join("firefox");
+                let chrome_ready = chrome_path.join("manifest.json").exists();
+                let firefox_ready = firefox_path.join("manifest.json").exists();
+                if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                    open = false;
+                }
 
                 egui::Window::new(tr(lang, "Tarayıcı Eklentileri Kurulumu", "Browser Extensions Setup"))
                     .open(&mut open)
                     .collapsible(false)
+                    .resizable(false)
                     .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
-                    .default_width(580.0)
-                    .max_width(580.0)
+                    .default_width(640.0)
+                    .max_width(640.0)
                     .show(ctx, |ui| {
+                        // Top readiness status strip
+                        egui::Frame::new()
+                            .fill(theme::BG_CARD_ELEVATED)
+                            .stroke(Stroke::new(1.0f32, theme::BORDER))
+                            .corner_radius(CornerRadius::same(7))
+                            .inner_margin(Margin::symmetric(10, 6))
+                            .show(ui, |ui| {
+                                ui.set_min_width(ui.available_width());
+                                ui.horizontal_wrapped(|ui| {
+                                    let (ag_dot, ag_col) = if self.agent_connected {
+                                        (tr(lang, "● Ajan Bağlı", "● Agent Connected"), theme::SUCCESS)
+                                    } else {
+                                        (tr(lang, "● Ajan Bağlı Değil", "● Agent Disconnected"), theme::WARNING)
+                                    };
+                                    ui.label(RichText::new(ag_dot).size(11.0).strong().color(ag_col));
+                                    ui.label(RichText::new("•").color(theme::BORDER));
+                                    ui.label(
+                                        RichText::new(if chrome_ready {
+                                            tr(lang, "Chromium Paketi Hazır", "Chromium Bundle Ready")
+                                        } else {
+                                            tr(lang, "Chromium Klasörü Bulunamadı", "Chromium Folder Missing")
+                                        })
+                                        .size(11.0)
+                                        .color(if chrome_ready { theme::ACCENT_CYAN } else { theme::WARNING }),
+                                    );
+                                    ui.label(RichText::new("•").color(theme::BORDER));
+                                    ui.label(
+                                        RichText::new(if firefox_ready {
+                                            tr(lang, "Firefox Paketi Hazır", "Firefox Bundle Ready")
+                                        } else {
+                                            tr(lang, "Firefox Klasörü Bulunamadı", "Firefox Folder Missing")
+                                        })
+                                        .size(11.0)
+                                        .color(if firefox_ready { theme::ACCENT_CYAN } else { theme::WARNING }),
+                                    );
+                                });
+                            });
+
+                        ui.add_space(8.0);
                         setting_card(ui, tr(lang, "Chrome Web Mağazası (Önerilen - Tek Tık)", "Chrome Web Store (Recommended - 1-Click)"), |ui| {
                             ui.label(
                                 RichText::new(tr(
                                     lang,
-                                    "NOVA Download Manager Connector artık Chrome Web Mağazası'nda yayında. Chrome, Edge veya Brave üzerinden tek tıkla kurabilirsiniz.",
+                                    "NOVA Download Manager Connector Chrome Web Mağazası'nda yayında. Chrome, Edge veya Brave üzerinden tek tıkla kurabilirsiniz.",
                                     "NOVA Download Manager Connector is live on the Chrome Web Store. Install in 1 click on Chrome, Edge, or Brave.",
                                 ))
                                 .size(11.5)
                                 .color(theme::TEXT_SECONDARY),
                             );
                             ui.add_space(6.0);
-                            if widgets::primary_button(ui, tr(lang, "Chrome Web Mağazası'ndan Kur", "Install from Chrome Web Store")).clicked() {
-                                let _ = open::that("https://chromewebstore.google.com/detail/dlnkjcedhenbplnmepgbegdgjoefkcmj");
-                            }
+                            ui.horizontal_wrapped(|ui| {
+                                if widgets::primary_button(ui, tr(lang, "Chrome Web Mağazası'ndan Kur", "Install from Chrome Web Store")).clicked() {
+                                    let _ = open::that("https://chromewebstore.google.com/detail/dlnkjcedhenbplnmepgbegdgjoefkcmj");
+                                }
+                                if ui.button(tr(lang, "Mağaza ID Kopyala", "Copy Store ID")).clicked() {
+                                    ctx.copy_text("dlnkjcedhenbplnmepgbegdgjoefkcmj".to_string());
+                                    self.toast = Some((tr(lang, "Eklenti ID panoya kopyalandı.", "Extension ID copied to clipboard.").into(), false, Instant::now()));
+                                }
+                            });
                         });
-                        ui.add_space(10.0);
+
+                        ui.add_space(8.0);
                         setting_card(ui, tr(lang, "Chrome / Edge / Brave (Yerel Geliştirici Modu)", "Chrome / Edge / Brave (Local Developer Mode)"), |ui| {
                             ui.label(
                                 RichText::new(tr(
                                     lang,
-                                    "En güncel yerel sürüm için 'chrome://extensions' -> Geliştirici Modu -> 'Paketlenmemiş öğe yükle' ile aşağıdaki klasörü seçebilirsiniz.",
-                                    "For the latest local build, open 'chrome://extensions' -> Developer Mode -> 'Load unpacked' and select the folder below.",
+                                    "1. Tarayıcı adresini kopyalayıp açın  2. Sağ üstten Geliştirici Modu'nu etkinleştirin  3. 'Paketlenmemiş öğe yükle' ile aşağıdaki klasörü seçin.",
+                                    "1. Copy and open browser extensions URL  2. Enable Developer Mode  3. Click 'Load unpacked' and select the folder below.",
                                 ))
-                                .size(11.5)
+                                .size(11.0)
                                 .color(theme::TEXT_SECONDARY),
                             );
                             ui.add_space(4.0);
-                            ui.label(
-                                RichText::new(chrome_path.to_string_lossy().as_ref())
-                                    .size(11.5)
-                                    .color(theme::ACCENT_CYAN),
-                            );
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new(chrome_path.to_string_lossy().as_ref())
+                                            .size(11.0)
+                                            .monospace()
+                                            .color(theme::ACCENT_CYAN),
+                                    )
+                                    .fill(theme::BG_INPUT)
+                                    .stroke(Stroke::new(1.0f32, theme::BORDER))
+                                    .corner_radius(CornerRadius::same(5)),
+                                )
+                                .on_hover_text(tr(lang, "Tıklayınca klasör yolunu kopyalar", "Click to copy folder path"))
+                                .clicked()
+                            {
+                                ctx.copy_text(chrome_path.to_string_lossy().into_owned());
+                                self.toast = Some((tr(lang, "Klasör yolu panoya kopyalandı.", "Folder path copied to clipboard.").into(), false, Instant::now()));
+                            }
                             ui.add_space(6.0);
-                            ui.horizontal(|ui| {
+                            ui.horizontal_wrapped(|ui| {
                                 if widgets::primary_button(ui, tr(lang, "Eklenti Klasörünü Aç", "Open Extension Folder")).clicked() {
                                     let _ = open::that(&chrome_path);
                                 }
-                                if ui.button(tr(lang, "chrome://extensions Kopyala", "Copy chrome://extensions")).clicked() {
+                                if ui.button("chrome://extensions").clicked() {
                                     ctx.copy_text("chrome://extensions".to_string());
                                     self.toast = Some((tr(lang, "chrome://extensions kopyalandı! Adres çubuğuna Ctrl+V yapın.", "chrome://extensions copied! Paste in address bar.").into(), false, Instant::now()));
                                 }
-                                if ui.button(tr(lang, "Klasör Yolunu Kopyala", "Copy Folder Path")).clicked() {
-                                    ctx.copy_text(chrome_path.to_string_lossy().into_owned());
-                                    self.toast = Some((tr(lang, "Klasör yolu panoya kopyalandı.", "Folder path copied to clipboard.").into(), false, Instant::now()));
-                                }
-                            });
-                            ui.add_space(4.0);
-                            ui.horizontal(|ui| {
-                                if ui.small_button("edge://extensions").clicked() {
+                                if ui.button("edge://extensions").clicked() {
                                     ctx.copy_text("edge://extensions".to_string());
                                     self.toast = Some((tr(lang, "edge://extensions kopyalandı.", "edge://extensions copied.").into(), false, Instant::now()));
                                 }
-                                if ui.small_button("brave://extensions").clicked() {
+                                if ui.button("brave://extensions").clicked() {
                                     ctx.copy_text("brave://extensions".to_string());
                                     self.toast = Some((tr(lang, "brave://extensions kopyalandı.", "brave://extensions copied.").into(), false, Instant::now()));
                                 }
-                                if ui.small_button("GitHub Releases").clicked() {
+                                if ui.button("GitHub Releases").clicked() {
                                     let _ = open::that("https://github.com/rea2721k/NOVA-Download-Manager-Rust/releases");
                                 }
                             });
                         });
 
-                        ui.add_space(10.0);
+                        ui.add_space(8.0);
                         setting_card(ui, "Firefox (about:debugging)", |ui| {
                             ui.label(
-                                RichText::new(firefox_path.to_string_lossy().as_ref())
-                                    .size(11.5)
-                                    .color(theme::ACCENT_CYAN),
+                                RichText::new(tr(
+                                    lang,
+                                    "about:debugging#/runtime/this-firefox -> 'Bu Firefox' -> 'Geçici Eklenti Yükle' ile klasördeki manifest.json dosyasını seçin.",
+                                    "Open about:debugging#/runtime/this-firefox -> 'This Firefox' -> 'Load Temporary Add-on' and select manifest.json inside the folder.",
+                                ))
+                                .size(11.0)
+                                .color(theme::TEXT_SECONDARY),
                             );
                             ui.add_space(4.0);
-                            ui.horizontal(|ui| {
-                                if ui.button(tr(lang, "Eklenti Klasörünü Aç", "Open Extension Folder")).clicked() {
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new(firefox_path.to_string_lossy().as_ref())
+                                            .size(11.0)
+                                            .monospace()
+                                            .color(theme::ACCENT_CYAN),
+                                    )
+                                    .fill(theme::BG_INPUT)
+                                    .stroke(Stroke::new(1.0f32, theme::BORDER))
+                                    .corner_radius(CornerRadius::same(5)),
+                                )
+                                .on_hover_text(tr(lang, "Tıklayınca klasör yolunu kopyalar", "Click to copy folder path"))
+                                .clicked()
+                            {
+                                ctx.copy_text(firefox_path.to_string_lossy().into_owned());
+                                self.toast = Some((tr(lang, "Firefox eklenti yolu panoya kopyalandı.", "Firefox extension path copied.").into(), false, Instant::now()));
+                            }
+                            ui.add_space(6.0);
+                            ui.horizontal_wrapped(|ui| {
+                                if widgets::primary_button(ui, tr(lang, "Eklenti Klasörünü Aç", "Open Extension Folder")).clicked() {
                                     let _ = open::that(&firefox_path);
                                 }
                                 if ui.button(tr(lang, "about:debugging Kopyala", "Copy about:debugging")).clicked() {
@@ -2666,6 +2749,13 @@ impl NovaApp {
                                     self.toast = Some((tr(lang, "Firefox eklenti yolu panoya kopyalandı.", "Firefox extension path copied.").into(), false, Instant::now()));
                                 }
                             });
+                        });
+
+                        ui.add_space(6.0);
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.button(tr(lang, "Kapat", "Close")).clicked() {
+                                open = false;
+                            }
                         });
                     });
                 if !open {
@@ -2679,6 +2769,7 @@ impl NovaApp {
                 egui::Window::new(tr(self.settings.language, "NOVA Ayarlar Merkezi", "NOVA Settings"))
                     .open(&mut open)
                     .collapsible(false)
+                    .resizable(false)
                     .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
                     .default_width(680.0)
                     .max_width(680.0)
