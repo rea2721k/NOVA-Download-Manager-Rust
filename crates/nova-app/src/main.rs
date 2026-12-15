@@ -622,7 +622,7 @@ impl eframe::App for NovaApp {
                     ui.vertical(|ui| {
                         ui.horizontal(|ui| {
                             ui.label(RichText::new("NOVA").size(16.5).strong().color(theme::TEXT_PRIMARY));
-                            ui.label(RichText::new(concat!("v", env!("CARGO_PKG_VERSION"))).size(10.0).strong().color(theme::PURPLE));
+                            ui.label(RichText::new(concat!("v", env!("CARGO_PKG_VERSION"))).size(11.0).strong().color(theme::ACCENT_CYAN));
                         });
                         ui.label(
                             RichText::new(format!("{}x TURBO", self.settings.default_connections))
@@ -1218,13 +1218,12 @@ impl NovaApp {
                     );
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let kpi_lbl = if self.show_kpi_cards {
-                    tr(self.settings.language, "Özeti Gizle", "Hide Summary")
-                } else {
-                    tr(self.settings.language, "Özeti Göster", "Show Summary")
-                };
-                if ui.small_button(kpi_lbl).clicked() {
-                    self.show_kpi_cards = !self.show_kpi_cards;
+                if self.show_kpi_cards
+                    && ui
+                        .small_button(tr(self.settings.language, "📊 Özeti Gizle", "📊 Hide Summary"))
+                        .clicked()
+                {
+                    self.show_kpi_cards = false;
                 }
                         if self.confirm_delete_all {
                             if ui.small_button(tr(self.settings.language, "Vazgeç", "Cancel")).clicked() {

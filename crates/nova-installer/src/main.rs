@@ -159,16 +159,22 @@ fn main() {
                 return;
             }
         }
+        let dir = install_dir();
         if let Err(e) = run_uninstall(wipe_all) {
             if !silent {
                 msg_box(APP_NAME, &format!("Kaldırma hatası: {e}"), 0x10);
             }
-        } else if !silent {
-            msg_box(
-                APP_NAME,
-                "NOVA Download Manager başarıyla kaldırıldı.",
-                0x40,
-            );
+        } else {
+            if !silent {
+                msg_box(
+                    APP_NAME,
+                    "NOVA Download Manager başarıyla kaldırıldı.",
+                    0x40,
+                );
+            }
+            if wipe_all {
+                schedule_dir_cleanup(&dir);
+            }
         }
         return;
     }
@@ -182,7 +188,7 @@ fn main() {
         .and_then(|p| fs::read_to_string(p).ok())
         .map(|txt| txt.contains(CHROMIUM_EXTENSION_ID) || txt.contains(CHROME_STORE_EXTENSION_ID))
         .unwrap_or(false);
-    if !silent && dir.join("nova.exe").exists() {
+    if !silent && is_installed(&dir) {
         let choice = msg_box(
             APP_NAME,
             "NOVA Download Manager zaten kurulu.\n\nEvet: Güncelle / Yeniden Kur\nHayır: Programı Kaldır\nİptal: Çık",
@@ -193,6 +199,7 @@ fn main() {
             7 => {
                 let _ = run_uninstall(true);
                 msg_box(APP_NAME, "NOVA Download Manager kaldırıldı.", 0x40);
+                schedule_dir_cleanup(&dir);
                 return;
             }
             _ => return,
@@ -411,7 +418,7 @@ $s1.Save()
 $s2 = $ws.CreateShortcut('{uninst_lnk}')
 $s2.TargetPath = '{uninst_exe}'
 $s2.Arguments = '--uninstall'
-$s2.WorkingDirectory = '{dir}'
+$s2.WorkingDirectory = $env:TEMP
 $s2.Save()
 $desk = [Environment]::GetFolderPath('Desktop')
 if ($desk) {{
@@ -434,7 +441,46 @@ if ($desk) {{
     let _ = cmd.status();
 }
 
+fn is_installed(dir: &Path) -> bool {
+    if !dir.join("nova.exe").exists() {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        use winreg::enums::HKEY_CURRENT_USER;
+        use winreg::RegKey;
+        let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+        return hkcu
+            .open_subkey(r"Software\Microsoft\Windows\CurrentVersion\Uninstall\NOVADownloadManager")
+            .is_ok();
+    }
+    #[cfg(not(windows))]
+    {
+        true
+    }
+}
+
+fn schedule_dir_cleanup(dir: &Path) {
+    if !dir.exists() {
+        return;
+    }
+    let _ = std::env::set_current_dir(std::env::temp_dir());
+    let mut cmd = Command::new("cmd");
+    cmd.current_dir(std::env::temp_dir());
+    cmd.args([
+        "/C",
+        &format!(
+            "ping -n 3 127.0.0.1 >nul & rmdir /s /q \"{}\"",
+            dir.display()
+        ),
+    ]);
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    let _ = cmd.spawn();
+}
+
 fn run_uninstall(wipe_all: bool) -> Result<(), String> {
+    let _ = std::env::set_current_dir(std::env::temp_dir());
     kill_running_processes();
 
     #[cfg(windows)]
@@ -456,6 +502,9 @@ fn run_uninstall(wipe_all: bool) -> Result<(), String> {
             format!(r"Software\Microsoft\Edge\NativeMessagingHosts\{NATIVE_HOST_NAME}"),
             format!(r"Software\BraveSoftware\Brave-Browser\NativeMessagingHosts\{NATIVE_HOST_NAME}"),
             format!(r"Software\Mozilla\NativeMessagingHosts\{NATIVE_HOST_NAME}"),
+            format!(r"Software\Google\Chrome\Extensions\{CHROME_STORE_EXTENSION_ID}"),
+            format!(r"Software\Microsoft\Edge\Extensions\{CHROME_STORE_EXTENSION_ID}"),
+            format!(r"Software\BraveSoftware\Brave-Browser\Extensions\{CHROME_STORE_EXTENSION_ID}"),
         ] {
             let _ = hkcu.delete_subkey_all(&key_path);
         }
@@ -465,21 +514,22 @@ fn run_uninstall(wipe_all: bool) -> Result<(), String> {
         let _ = fs::remove_dir_all(sm);
     }
 
+    if let Some(desk) = dirs::desktop_dir() {
+        let _ = fs::remove_file(desk.join("NOVA Download Manager.lnk"));
+    }
+
     if wipe_all {
         let dir = install_dir();
-        if dir.exists() {
-            let mut cmd = Command::new("cmd");
-            cmd.args([
-                "/C",
-                &format!(
-                    "timeout /t 2 /nobreak >nul & rmdir /s /q \"{}\"",
-                    dir.display()
-                ),
-            ]);
-            #[cfg(windows)]
-            cmd.creation_flags(CREATE_NO_WINDOW);
-            let _ = cmd.spawn();
+        for fname in [
+            "nova.exe",
+            "nova-agent.exe",
+            "nova-bridge.exe",
+            "com.nova.downloadmanager.chromium.json",
+            "com.nova.downloadmanager.firefox.json",
+        ] {
+            let _ = fs::remove_file(dir.join(fname));
         }
+        let _ = fs::remove_dir_all(dir.join("extensions"));
     }
 
     Ok(())

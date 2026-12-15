@@ -498,8 +498,8 @@ pub fn draw_sparkline(ui: &mut Ui, samples: &[f64], height: f32) {
             rect.center(),
             egui::Align2::CENTER_CENTER,
             "0 B/s",
-            egui::FontId::proportional(9.5),
-            theme::TEXT_MUTED,
+            egui::FontId::proportional(10.0),
+            theme::TEXT_SECONDARY,
         );
         return;
     }
