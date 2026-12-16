@@ -1764,7 +1764,7 @@ impl NovaApp {
                             ui.close_menu();
                         }
                         if ui.button(tr(lang, "URL'yi Kopyala", "Copy URL")).clicked() {
-                            ctx.copy_text(item.url.clone());
+                            ui.ctx().copy_text(item.url.clone());
                             self.toast = Some((tr(lang, "İndirme bağlantısı kopyalandı.", "Download URL copied.").into(), false, Instant::now()));
                             ui.close_menu();
                         }
