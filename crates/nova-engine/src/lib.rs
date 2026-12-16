@@ -1021,7 +1021,12 @@ impl DownloadManager {
                     target.eta_seconds = None;
                     target.completed_at = Some(Utc::now());
                     if self.settings.read().await.auto_open_completed {
-                        let _ = open::that(target.full_path());
+                        #[cfg(windows)]
+                        {
+                            let _ = std::process::Command::new("cmd")
+                                .args(["/C", "start", "", &target.full_path().to_string_lossy()])
+                                .spawn();
+                        }
                     }
                     target.error_message = None;
                     target.segments = item.segments.clone();
