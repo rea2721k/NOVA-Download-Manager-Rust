@@ -1760,7 +1760,7 @@ impl NovaApp {
                     }
                     row_resp.context_menu(|ui| {
                         if ui.button(tr(lang, "Klasörü Aç", "Open Folder")).clicked() {
-                            open::that(&item.destination_dir);
+                            let _ = open::that(&item.destination_dir);
                             ui.close_menu();
                         }
                         if ui.button(tr(lang, "URL'yi Kopyala", "Copy URL")).clicked() {
@@ -1783,7 +1783,8 @@ impl NovaApp {
                             }));
                             ui.close_menu();
                         }
-                    }); else if is_paused_or_err {
+                    });
+                    else if is_paused_or_err {
                         if widgets::icon_tile_button(&mut act_ui, ToolbarIcon::Resume, theme::SUCCESS, 28.0, true)
                             .on_hover_text(tr(lang, "Devam Et", "Resume"))
                             .clicked()
