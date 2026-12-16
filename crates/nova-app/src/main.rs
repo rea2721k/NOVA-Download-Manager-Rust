@@ -449,7 +449,7 @@ impl NovaApp {
             } else if ctx.input(|i| i.key_pressed(egui::Key::Enter)) {
                 if let Some(sel) = self.selected_item().cloned() {
                     if sel.status == DownloadStatus::Completed {
-                        let _ = open::that(sel.full_path());
+                        open_path_target(sel.full_path());
                     } else {
                         let _ = nova_ipc::launch_detail_detached(&sel.id, false);
                     }
@@ -868,7 +868,7 @@ impl eframe::App for NovaApp {
                                 )
                                 .clicked()
                             {
-                                let _ = open::that(&sel.destination_dir);
+                                open_path_target(&sel.destination_dir);
                             }
                             if sel.status == DownloadStatus::Completed {
                                 if ui
@@ -880,7 +880,7 @@ impl eframe::App for NovaApp {
                                     )
                                     .clicked()
                                 {
-                                    let _ = open::that(sel.full_path());
+                                    open_path_target(sel.full_path());
                                 }
                             } else if matches!(sel.status, DownloadStatus::Paused | DownloadStatus::Failed | DownloadStatus::Cancelled) {
                                 if ui
@@ -1599,7 +1599,7 @@ impl NovaApp {
 
                     let rp = ui.painter();
                     rp.rect_filled(r_rect, CornerRadius::same(9), bg);
-                    rp.rect_stroke(r_rect, CornerRadius::same(9), Stroke::new(1.0, border_col), StrokeKind::Inside);
+                    rp.rect_stroke(r_rect, CornerRadius::same(9), Stroke::new(1.0f32, border_col), StrokeKind::Inside);
                     if is_sel {
                         let accent_bar = Rect::from_min_size(
                             Pos2::new(r_rect.min.x + 1.0, r_rect.min.y + 6.0),
@@ -1752,7 +1752,7 @@ impl NovaApp {
                             .on_hover_text(tr(lang, "Dosyayı Aç", "Open File"))
                             .clicked()
                         {
-                            let _ = open::that(item.full_path());
+                            open_path_target(item.full_path());
                         }
                     }
                     if row_resp.secondary_clicked() {
@@ -1760,7 +1760,7 @@ impl NovaApp {
                     }
                     row_resp.context_menu(|ui| {
                         if ui.button(tr(lang, "Klasörü Aç", "Open Folder")).clicked() {
-                            let _ = open::that(&item.destination_dir);
+                            open_path_target(&item.destination_dir);
                             ui.close_menu();
                         }
                         if ui.button(tr(lang, "URL'yi Kopyala", "Copy URL")).clicked() {
@@ -1809,7 +1809,7 @@ impl NovaApp {
                         .on_hover_text(tr(lang, "Klasörü Aç", "Open Folder"))
                         .clicked()
                     {
-                        let _ = open::that(&item.destination_dir);
+                        open_path_target(&item.destination_dir);
                     }
                     if widgets::icon_tile_button(&mut act_ui, ToolbarIcon::Delete, theme::DANGER, 28.0, true)
                         .on_hover_text(tr(lang, "Sil (Shift+Tık: Diskten de sil)", "Remove (Shift+Click: Delete from disk)"))
@@ -1830,7 +1830,7 @@ impl NovaApp {
                     }
                     if resp.double_clicked() {
                         if item.status == DownloadStatus::Completed {
-                            let _ = open::that(item.full_path());
+                            open_path_target(item.full_path());
                         } else {
                             self.selected_id = Some(item.id.clone());
                             if let Some(ref id) = self.selected_id {
@@ -1863,7 +1863,7 @@ impl NovaApp {
                             ui.close_menu();
                         }
                         if item.status == DownloadStatus::Completed && ui.button(tr(lang, "Dosyayı Aç", "Open File")).clicked() {
-                            let _ = open::that(item.full_path());
+                            open_path_target(item.full_path());
                             ui.close_menu();
                         }
                         if ui.button(tr(self.settings.language, "Bağlantıyı Kopyala", "Copy URL")).clicked() {
@@ -1878,7 +1878,7 @@ impl NovaApp {
                             ui.close_menu();
                         }
                         if ui.button(tr(self.settings.language, "Klasörü Aç", "Open Folder")).clicked() {
-                            let _ = open::that(&item.destination_dir);
+                            open_path_target(&item.destination_dir);
                             ui.close_menu();
                         }
                         if let Some(ref err_msg) = item.error_message {
@@ -2695,7 +2695,7 @@ impl NovaApp {
                             ui.add_space(6.0);
                             ui.horizontal_wrapped(|ui| {
                                 if widgets::primary_button(ui, tr(lang, "Chrome Web Mağazası'ndan Kur", "Install from Chrome Web Store")).clicked() {
-                                    let _ = open::that("https://chromewebstore.google.com/detail/dlnkjcedhenbplnmepgbegdgjoefkcmj");
+                                    open_url_target("https://chromewebstore.google.com/detail/dlnkjcedhenbplnmepgbegdgjoefkcmj");
                                 }
                                 if ui.button(tr(lang, "Mağaza ID Kopyala", "Copy Store ID")).clicked() {
                                     ctx.copy_text("dlnkjcedhenbplnmepgbegdgjoefkcmj".to_string());
@@ -2737,7 +2737,7 @@ impl NovaApp {
                             ui.add_space(6.0);
                             ui.horizontal_wrapped(|ui| {
                                 if widgets::primary_button(ui, tr(lang, "Eklenti Klasörünü Aç", "Open Extension Folder")).clicked() {
-                                    let _ = open::that(&chrome_path);
+                                    open_path_target(&chrome_path);
                                 }
                                 if ui.button("chrome://extensions").clicked() {
                                     ctx.copy_text("chrome://extensions".to_string());
@@ -2752,7 +2752,7 @@ impl NovaApp {
                                     self.toast = Some((tr(lang, "brave://extensions kopyalandı.", "brave://extensions copied.").into(), false, Instant::now()));
                                 }
                                 if ui.button("GitHub Releases").clicked() {
-                                    let _ = open::that("https://github.com/rea2721k/NOVA-Download-Manager-Rust/releases");
+                                    open_url_target("https://github.com/rea2721k/NOVA-Download-Manager-Rust/releases");
                                 }
                             });
                         });
@@ -2790,7 +2790,7 @@ impl NovaApp {
                             ui.add_space(6.0);
                             ui.horizontal_wrapped(|ui| {
                                 if widgets::primary_button(ui, tr(lang, "Eklenti Klasörünü Aç", "Open Extension Folder")).clicked() {
-                                    let _ = open::that(&firefox_path);
+                                    open_path_target(&firefox_path);
                                 }
                                 if ui.button(tr(lang, "about:debugging Kopyala", "Copy about:debugging")).clicked() {
                                     ctx.copy_text("about:debugging#/runtime/this-firefox".to_string());
@@ -2864,7 +2864,7 @@ impl NovaApp {
                                                     }
                                                 }
                                                 if ui.button(tr(lang, "Aç", "Open")).clicked() {
-                                                    let _ = open::that(&self.settings.download_dir);
+                                                    open_path_target(&self.settings.download_dir);
                                                 }
                                             });
                                         });
@@ -3086,7 +3086,7 @@ impl NovaApp {
                                                     self.modal = ActiveModal::Extensions;
                                                 }
                                                 if ui.button(tr(lang, "Veri & Ayar Klasörünü Aç", "Open Data & Settings Folder")).clicked() {
-                                                    let _ = open::that(data_dir());
+                                                    open_path_target(data_dir());
                                                 }
                                                 if ui.button(tr(lang, "Ayarları JSON Kopyala", "Copy Settings JSON")).clicked() {
                                                     if let Ok(json_s) = serde_json::to_string_pretty(&self.settings) {
@@ -3941,7 +3941,7 @@ impl eframe::App for DetailPopupApp {
                                     ui.add(egui::Label::new(RichText::new(format!("{}: {}", tr(lang, "Kayıt Yolu", "Destination"), item.destination_dir)).size(11.5).color(theme::TEXT_SECONDARY)).wrap());
                                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                         if ui.small_button(format!("📂 {}", tr(lang, "Klasörü Aç", "Open Folder"))).clicked() {
-                                            let _ = open::that(&item.destination_dir);
+                                            open_path_target(&item.destination_dir);
                                         }
                                     });
                                 });
@@ -3982,11 +3982,11 @@ impl eframe::App for DetailPopupApp {
                             }
                             if item.status == DownloadStatus::Completed {
                                 if ui.button(format!("📂 {}", tr(lang, "Klasörü Aç", "Open Folder"))).clicked() {
-                                    let _ = open::that(&item.destination_dir);
+                                    open_path_target(&item.destination_dir);
                                 }
                                 if ui.button(format!("▶ {}", tr(lang, "Aç", "Open"))).clicked() {
                                     let full = std::path::Path::new(&item.destination_dir).join(&item.file_name);
-                                    let _ = open::that(full);
+                                    open_path_target(full);
                                 }
                             } else if item.status == DownloadStatus::Downloading || item.status == DownloadStatus::Probing || item.status == DownloadStatus::Queued {
                                 if ui.button(format!("⏸ {}", tr(lang, "Duraklat", "Pause"))).clicked() {

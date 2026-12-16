@@ -86,7 +86,7 @@ pub fn gradient_accent(t: f32) -> Color32 {
 pub fn draw_gradient_progress_bar_in_rect(p: &egui::Painter, rect: Rect, progress: f32, paused_or_err: Option<Color32>) {
     let rad = (rect.height() / 2.0).round().max(3.0) as u8;
     p.rect_filled(rect, CornerRadius::same(rad), theme::BG_INPUT);
-    p.rect_stroke(rect, CornerRadius::same(rad), Stroke::new(1.0, theme::BORDER_SUBTLE), StrokeKind::Inside);
+    p.rect_stroke(rect, CornerRadius::same(rad), Stroke::new(1.0f32, theme::BORDER_SUBTLE), StrokeKind::Inside);
 
     let prog = progress.clamp(0.0, 1.0);
     if prog <= 0.0 {
@@ -595,7 +595,7 @@ pub fn icon_tile_button(
     };
 
     p.rect_filled(rect, CornerRadius::same(8), fill);
-    p.rect_stroke(rect, CornerRadius::same(8), Stroke::new(1.0, border_col), StrokeKind::Inside);
+    p.rect_stroke(rect, CornerRadius::same(8), Stroke::new(1.0f32, border_col), StrokeKind::Inside);
 
     let icon_col = if !enabled {
         Color32::from_rgba_unmultiplied(126, 128, 148, 150)
@@ -617,7 +617,7 @@ pub fn segmented_tab_pill(ui: &mut Ui, label: &str, active: bool) -> egui::Respo
 
     if active {
         p.rect_filled(rect, CornerRadius::same(7), theme::BG_CARD_ELEVATED);
-        p.rect_stroke(rect, CornerRadius::same(7), Stroke::new(1.0, Color32::from_rgb(64, 64, 82)), StrokeKind::Inside);
+        p.rect_stroke(rect, CornerRadius::same(7), Stroke::new(1.0f32, Color32::from_rgb(64, 64, 82)), StrokeKind::Inside);
         // Gradient bottom underline
         let steps = 10usize;
         let bar_w = rect.width() - 16.0;
@@ -652,7 +652,7 @@ pub fn draw_file_type_badge(p: &egui::Painter, center: Pos2, tag: &str, accent: 
     let bg = Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 30);
     let border = Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 115);
     p.rect_filled(rect, CornerRadius::same(9), bg);
-    p.rect_stroke(rect, CornerRadius::same(9), Stroke::new(1.0, border), StrokeKind::Inside);
+    p.rect_stroke(rect, CornerRadius::same(9), Stroke::new(1.0f32, border), StrokeKind::Inside);
 
     let short = if tag.len() > 4 { &tag[..4] } else { tag };
     p.text(
