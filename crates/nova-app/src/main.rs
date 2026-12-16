@@ -2929,11 +2929,11 @@ impl NovaApp {
                                             );
                                             ui.add_space(4.0);
                                             ui.horizontal(|ui| {
-                                                ui.label(RichText::new(tr(lang, "Klasör Kuralları:", "Folder Rules:")).size(11.0).color(theme::TEXT_SECONDARY));
+                                                ui.label(RichText::new(tr(lang, "Ek Klasör Kuralları:", "Extra Folder Rules:")).size(11.0).color(theme::TEXT_SECONDARY));
                                                 ui.add(
                                                     egui::TextEdit::singleline(&mut self.settings.custom_folder_rules)
-                                                        .hint_text("iso,zip=D:\Arsiv;mp4=D:\Video")
-                                                        .desired_width(260.0),
+                                                        .hint_text("iso,zip=D:/Arsiv;mp4=D:/Video")
+                                                        .desired_width(250.0),
                                                 );
                                             });
                                             ui.add_space(6.0);
