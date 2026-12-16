@@ -1755,10 +1755,10 @@ impl NovaApp {
                             open::that(item.full_path());
                         }
                     }
-                    if row_resp.secondary_clicked() {
+                    if resp.secondary_clicked() {
                         self.selected_id = Some(item.id.clone());
                     }
-                    row_resp.context_menu(|ui| {
+                    resp.context_menu(|ui| {
                         if ui.button(tr(lang, "Klasörü Aç", "Open Folder")).clicked() {
                             let _ = open::that(&item.destination_dir);
                             ui.close_menu();

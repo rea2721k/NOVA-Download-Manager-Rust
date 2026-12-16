@@ -156,7 +156,7 @@ pub fn gradient_outline_button(ui: &mut Ui, label: &str, min_size: Vec2) -> egui
 
     // Draw gradient border segments cleanly around the rounded rect
     let steps = 16usize;
-    let sw = if hovered { 1.6 } else { 1.35 };
+    let sw = if hovered { 1.6f32 } else { 1.35f32 };
     for i in 0..steps {
         let t0 = i as f32 / steps as f32;
         let t1 = (i + 1) as f32 / steps as f32;
