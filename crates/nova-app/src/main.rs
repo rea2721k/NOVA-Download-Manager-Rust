@@ -1784,7 +1784,7 @@ impl NovaApp {
                             ui.close_menu();
                         }
                     });
-                    else if is_paused_or_err {
+                    if is_paused_or_err {
                         if widgets::icon_tile_button(&mut act_ui, ToolbarIcon::Resume, theme::SUCCESS, 28.0, true)
                             .on_hover_text(tr(lang, "Devam Et", "Resume"))
                             .clicked()
