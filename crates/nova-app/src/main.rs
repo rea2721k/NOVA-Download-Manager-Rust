@@ -1006,6 +1006,22 @@ impl eframe::App for NovaApp {
                     );
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if self.settings.post_download_action == PostDownloadAction::Shutdown {
+                            if ui
+                                .small_button(tr(self.settings.language, "Kapatmayı İptal", "Cancel Shutdown"))
+                                .clicked()
+                            {
+                                #[cfg(windows)]
+                                {
+                                    let _ = std::process::Command::new("shutdown").arg("/a").spawn();
+                                }
+                                self.settings.post_download_action = PostDownloadAction::None;
+                                let _ = self.cmd_tx.send(WorkerCmd::Send(IpcRequest::UpdateSettings {
+                                    settings: self.settings.clone(),
+                                }));
+                            }
+                            ui.add_space(4.0);
+                        }
                         ui.scope(|ui| {
                             ui.set_width(140.0);
                             let samples: Vec<f64> = self.speed_history.iter().copied().collect();
@@ -1325,7 +1341,8 @@ impl NovaApp {
                     ui.label(RichText::new("•").color(theme::BORDER));
                     ui.label(RichText::new(format!("{}: {active_count} / {queued_count}", tr(lang, "Aktif/Sıra", "Active/Queue"))).size(11.5).color(theme::TEXT_PRIMARY));
                     ui.label(RichText::new("•").color(theme::BORDER));
-                    ui.label(RichText::new(format!("{}: {done_count}", tr(lang, "Tamamlanan", "Completed"))).size(11.5).color(theme::SUCCESS));
+                    let done_bytes: u64 = self.items.iter().filter(|i| i.status == DownloadStatus::Completed).map(|i| i.downloaded_bytes).sum();
+                    ui.label(RichText::new(format!("{}: {done_count} ({})", tr(lang, "Tamamlanan", "Completed"), format_bytes(done_bytes))).size(11.5).color(theme::SUCCESS));
                     ui.label(RichText::new("•").color(theme::BORDER));
                     ui.label(RichText::new(format!("{}: {}x Turbo", tr(lang, "Motor", "Engine"), self.settings.default_connections)).size(11.5).color(theme::ACCENT_GLOW));
                     ui.label(RichText::new("•").color(theme::BORDER));
@@ -1599,6 +1616,7 @@ impl NovaApp {
                         FileCategory::Archives => theme::PURPLE,
                         FileCategory::Programs => theme::ACCENT_BLUE,
                         FileCategory::Videos => theme::ACCENT_CYAN,
+                        FileCategory::Audio => theme::ACCENT_GLOW,
                         FileCategory::Documents => theme::WARNING,
                         FileCategory::Other => theme::SUCCESS,
                     };
@@ -1621,6 +1639,13 @@ impl NovaApp {
                     );
                     let sub_line = if let Some(err) = &item.error_message {
                         format!("{} • {}", item.source_host, truncate_str(err, 42))
+                    } else if let Some(done_at) = item.completed_at {
+                        format!(
+                            "{} • {} • {}",
+                            item.source_host,
+                            done_at.with_timezone(&chrono::Local).format("%H:%M"),
+                            truncate_str(&item.destination_dir, 32)
+                        )
                     } else {
                         format!("{} • {}", item.source_host, truncate_str(&item.destination_dir, 40))
                     };
@@ -1729,7 +1754,36 @@ impl NovaApp {
                         {
                             let _ = open::that(item.full_path());
                         }
-                    } else if is_paused_or_err {
+                    }
+                    if row_resp.secondary_clicked() {
+                        self.selected_id = Some(item.id.clone());
+                    }
+                    row_resp.context_menu(|ui| {
+                        if ui.button(tr(lang, "Klasörü Aç", "Open Folder")).clicked() {
+                            let _ = open::that(&item.destination_dir);
+                            ui.close_menu();
+                        }
+                        if ui.button(tr(lang, "URL'yi Kopyala", "Copy URL")).clicked() {
+                            ctx.copy_text(item.url.clone());
+                            self.toast = Some((tr(lang, "İndirme bağlantısı kopyalandı.", "Download URL copied.").into(), false, Instant::now()));
+                            ui.close_menu();
+                        }
+                        if ui.button(tr(lang, "SHA-256 Doğrula", "Verify SHA-256")).clicked() {
+                            self.hash_target_id = item.id.clone();
+                            self.hash_target_name = item.file_name.clone();
+                            self.hash_computed = None;
+                            self.modal = ActiveModal::HashCheck;
+                            let _ = self.cmd_tx.send(WorkerCmd::Send(IpcRequest::ComputeHash { id: item.id.clone() }));
+                            ui.close_menu();
+                        }
+                        if ui.button(tr(lang, "Kaydı Kaldır", "Remove Record")).clicked() {
+                            let _ = self.cmd_tx.send(WorkerCmd::Send(IpcRequest::Remove {
+                                id: item.id.clone(),
+                                delete_file: false,
+                            }));
+                            ui.close_menu();
+                        }
+                    }); else if is_paused_or_err {
                         if widgets::icon_tile_button(&mut act_ui, ToolbarIcon::Resume, theme::SUCCESS, 28.0, true)
                             .on_hover_text(tr(lang, "Devam Et", "Resume"))
                             .clicked()
@@ -2847,17 +2901,40 @@ impl NovaApp {
                                                 tr(lang, "İndirme bittiğinde sistem bildirim sesi çalar", "Plays notification chime when a download completes"),
                                             );
                                             ui.add_space(4.0);
-                                            ui.horizontal(|ui| {
+                                            ui.horizontal_wrapped(|ui| {
                                                 ui.checkbox(
                                                     &mut self.settings.schedule_enabled,
-                                                    tr(lang, "Zamanlayıcı (Başlat):", "Scheduler (Start at):"),
+                                                    tr(lang, "Zamanlayıcı:", "Scheduler:"),
                                                 );
+                                                ui.label(RichText::new(tr(lang, "Başlat", "Start")).size(11.0).color(theme::TEXT_SECONDARY));
                                                 ui.add(
                                                     egui::TextEdit::singleline(&mut self.settings.schedule_start_hhmm)
                                                         .hint_text("02:00")
-                                                        .desired_width(64.0),
+                                                        .desired_width(58.0),
+                                                );
+                                                ui.label(RichText::new(tr(lang, "Duraklat", "Pause")).size(11.0).color(theme::TEXT_SECONDARY));
+                                                ui.add(
+                                                    egui::TextEdit::singleline(&mut self.settings.schedule_end_hhmm)
+                                                        .hint_text("08:00")
+                                                        .desired_width(58.0),
                                                 );
                                                 ui.label(RichText::new("(HH:MM)").size(11.0).color(theme::TEXT_MUTED));
+                                            });
+                                            ui.add_space(4.0);
+                                            widgets::toggle_switch(
+                                                ui,
+                                                &mut self.settings.auto_open_completed,
+                                                tr(lang, "Biten Dosyayı Otomatik Aç", "Auto-Open Completed Files"),
+                                                tr(lang, "İndirme tamamlandığında dosyayı varsayılan uygulamayla açar", "Opens finished file with default app upon completion"),
+                                            );
+                                            ui.add_space(4.0);
+                                            ui.horizontal(|ui| {
+                                                ui.label(RichText::new(tr(lang, "Klasör Kuralları:", "Folder Rules:")).size(11.0).color(theme::TEXT_SECONDARY));
+                                                ui.add(
+                                                    egui::TextEdit::singleline(&mut self.settings.custom_folder_rules)
+                                                        .hint_text("iso,zip=D:\Arsiv;mp4=D:\Video")
+                                                        .desired_width(260.0),
+                                                );
                                             });
                                             ui.add_space(6.0);
                                             ui.horizontal(|ui| {
@@ -2919,6 +2996,10 @@ impl NovaApp {
                                             ui.horizontal(|ui| {
                                                 ui.label(tr(lang, "Otomatik Yeniden Deneme:", "Max Retries:"));
                                                 ui.add(egui::Slider::new(&mut self.settings.max_retries, 0..=10));
+                                            });
+                                            ui.horizontal(|ui| {
+                                                ui.label(tr(lang, "Ağ Kopması Tekrar Sınırı:", "Auto-Retry Cap:"));
+                                                ui.add(egui::Slider::new(&mut self.settings.max_auto_retries, 1..=10));
                                             });
                                         });
                                         ui.add_space(10.0);

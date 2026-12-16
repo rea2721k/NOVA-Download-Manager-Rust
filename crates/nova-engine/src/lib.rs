@@ -21,6 +21,39 @@ use std::time::{Duration, Instant};
 use tokio::sync::{Mutex, RwLock};
 use tokio_util::sync::CancellationToken;
 
+fn resolve_destination_dir(settings: &AppSettings, file_name: &str, explicit_dir: Option<&str>) -> String {
+    if let Some(d) = explicit_dir.map(str::trim).filter(|s| !s.is_empty()) {
+        return d.to_string();
+    }
+    let ext = file_name
+        .rsplit('.')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if !ext.is_empty() && !settings.custom_folder_rules.trim().is_empty() {
+        for rule in settings.custom_folder_rules.split(';') {
+            let trimmed = rule.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Some((exts_part, target_part)) = trimmed.split_once('=') {
+                let target_dir = target_part.trim();
+                if target_dir.is_empty() {
+                    continue;
+                }
+                let matched = exts_part
+                    .split(',')
+                    .map(|x| x.trim().trim_start_matches('.').to_ascii_lowercase())
+                    .any(|e| !e.is_empty() && e == ext);
+                if matched {
+                    return target_dir.to_string();
+                }
+            }
+        }
+    }
+    settings.download_dir.clone()
+}
+
 const DEFAULT_CHROME_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 const WRITE_BUFFER_SIZE: usize = 4 * 1024 * 1024; // 4 MB lock-free zero-copy I/O buffer
 
@@ -80,12 +113,18 @@ impl DownloadManager {
                     }
                     let s = mgr.settings.read().await.clone();
 
-                    // 1. Scheduler check (HH:MM)
+                    // 1. Scheduler check (HH:MM start & optional end)
                     if s.schedule_enabled {
                         let now_hhmm = chrono::Local::now().format("%H:%M").to_string();
                         if now_hhmm == s.schedule_start_hhmm.trim() && last_sched_min != now_hhmm {
-                            last_sched_min = now_hhmm;
+                            last_sched_min = now_hhmm.clone();
                             mgr.resume_all().await;
+                        } else if !s.schedule_end_hhmm.trim().is_empty()
+                            && now_hhmm == s.schedule_end_hhmm.trim()
+                            && last_sched_min != now_hhmm
+                        {
+                            last_sched_min = now_hhmm;
+                            mgr.pause_all().await;
                         }
                     }
 
@@ -107,9 +146,10 @@ impl DownloadManager {
                                 .map(|i| i.id.clone())
                                 .collect()
                         };
+                        let max_r = s.max_auto_retries.clamp(1, 10);
                         for cid in candidates {
                             let cnt = retry_counts.entry(cid.clone()).or_insert(0);
-                            if *cnt < 3 {
+                            if *cnt < max_r {
                                 *cnt += 1;
                                 mgr.resume(&cid).await;
                             }
@@ -980,6 +1020,9 @@ impl DownloadManager {
                     target.speed_bps = 0.0;
                     target.eta_seconds = None;
                     target.completed_at = Some(Utc::now());
+                    if self.settings.read().await.auto_open_completed {
+                        let _ = open::that(target.full_path());
+                    }
                     target.error_message = None;
                     target.segments = item.segments.clone();
                     let _ = self.store.upsert_download(target);
@@ -1006,11 +1049,20 @@ impl DownloadManager {
                         let _ = std::process::Command::new("shutdown")
                             .args(["/s", "/t", "30", "/c", "NOVA Download Manager: Tüm indirmeler tamamlandı."])
                             .spawn();
+                        let mut sg = self.settings.write().await;
+                        sg.post_download_action = PostDownloadAction::None;
+                        let _ = self.store.save_settings(&sg);
+                        let mut sg = self.settings.write().await;
+                        sg.post_download_action = PostDownloadAction::None;
+                        let _ = self.store.save_settings(&sg);
                     }
                     PostDownloadAction::Sleep => {
                         let _ = std::process::Command::new("rundll32.exe")
                             .args(["powrprof.dll,SetSuspendState", "0,1,0"])
                             .spawn();
+                        let mut sg = self.settings.write().await;
+                        sg.post_download_action = PostDownloadAction::None;
+                        let _ = self.store.save_settings(&sg);
                     }
                 }
                 #[cfg(not(windows))]

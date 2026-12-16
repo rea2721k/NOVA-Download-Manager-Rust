@@ -95,22 +95,30 @@ pub enum FileCategory {
     Archives,
     Programs,
     Videos,
+    Audio,
     Documents,
     Other,
 }
 
 impl FileCategory {
     pub fn from_filename(name: &str) -> Self {
+        let lower_name = name.to_ascii_lowercase();
+        for compound in [".tar.gz", ".tar.bz2", ".tar.xz", ".tar.zst"] {
+            if lower_name.ends_with(compound) {
+                return Self::Archives;
+            }
+        }
         let ext = name
             .rsplit('.')
             .next()
             .unwrap_or("")
             .to_ascii_lowercase();
         match ext.as_str() {
-            "zip" | "rar" | "7z" | "tar" | "gz" | "xz" | "bz2" | "iso" | "cab" => Self::Archives,
-            "exe" | "msi" | "msix" | "bat" | "cmd" | "appx" | "dll" => Self::Programs,
-            "mp4" | "mkv" | "avi" | "mov" | "webm" | "flv" | "wmv" | "m4v" => Self::Videos,
-            "pdf" | "doc" | "docx" | "xls" | "xlsx" | "ppt" | "pptx" | "txt" | "md" | "csv" => {
+            "zip" | "rar" | "7z" | "tar" | "gz" | "xz" | "bz2" | "zst" | "lz4" | "iso" | "cab" | "img" => Self::Archives,
+            "exe" | "msi" | "msix" | "bat" | "cmd" | "appx" | "dll" | "ps1" | "sh" => Self::Programs,
+            "mp4" | "mkv" | "avi" | "mov" | "webm" | "flv" | "wmv" | "m4v" | "ts" => Self::Videos,
+            "mp3" | "flac" | "wav" | "aac" | "ogg" | "m4a" | "opus" | "wma" => Self::Audio,
+            "pdf" | "doc" | "docx" | "xls" | "xlsx" | "ppt" | "pptx" | "txt" | "md" | "csv" | "rtf" | "epub" => {
                 Self::Documents
             }
             _ => Self::Other,
@@ -122,6 +130,7 @@ impl FileCategory {
             Self::Archives => "ARŞİV",
             Self::Programs => "UYGULAMA",
             Self::Videos => "VİDEO",
+            Self::Audio => "SES",
             Self::Documents => "BELGE",
             Self::Other => "DOSYA",
         }
@@ -369,6 +378,22 @@ pub struct AppSettings {
     pub sound_on_complete: bool,
     #[serde(default = "default_ui_scale")]
     pub ui_scale: f32,
+    #[serde(default = "default_true")]
+    pub auto_open_completed: bool,
+    #[serde(default)]
+    pub custom_folder_rules: String,
+    #[serde(default)]
+    pub schedule_end_hhmm: String,
+    #[serde(default = "default_max_auto_retries")]
+    pub max_auto_retries: u8,
+}
+
+fn default_max_auto_retries() -> u8 {
+    3
+}
+
+fn default_true() -> bool {
+    true
 }
 
 fn default_ui_scale() -> f32 {
@@ -395,6 +420,10 @@ impl Default for AppSettings {
             schedule_start_hhmm: "02:00".to_string(),
             sound_on_complete: true,
             ui_scale: 1.0,
+            auto_open_completed: false,
+            custom_folder_rules: String::new(),
+            schedule_end_hhmm: String::new(),
+            max_auto_retries: 3,
         }
     }
 }
