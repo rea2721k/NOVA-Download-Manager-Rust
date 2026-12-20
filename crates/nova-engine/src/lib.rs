@@ -55,7 +55,7 @@ fn resolve_destination_dir(settings: &AppSettings, file_name: &str, explicit_dir
 }
 
 const DEFAULT_CHROME_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
-const WRITE_BUFFER_SIZE: usize = 4 * 1024 * 1024; // 4 MB lock-free zero-copy I/O buffer
+const WRITE_BUFFER_SIZE: usize = 2 * 1024 * 1024; // 2 MB lock-free zero-copy I/O buffer
 
 #[derive(Clone, Debug)]
 struct HostProfile {
@@ -745,15 +745,16 @@ impl DownloadManager {
                 HostProfile::default()
             };
             let max_allowed = n_workers.min(host_prof.max_safe_conns as usize).max(1);
-            let initial_active = if n_workers <= 4 {
+            let initial_active = if n_workers <= 4 || speed_limit_bps > 0 {
                 max_allowed
             } else {
-                host_prof.optimal_conns.unwrap_or(8).clamp(2, max_allowed as u8) as usize
+                let default_start = (max_allowed.min(16)) as u8;
+                host_prof.optimal_conns.unwrap_or(default_start).clamp(4, max_allowed as u8) as usize
             };
             let active_limit = Arc::new(std::sync::atomic::AtomicUsize::new(initial_active));
             let rate_limited_flag = Arc::new(AtomicBool::new(false));
             let per_seg_limit = if speed_limit_bps > 0 {
-                (speed_limit_bps / n_workers as u64).max(16 * 1024)
+                (speed_limit_bps / initial_active.max(1) as u64).max(16 * 1024)
             } else {
                 0
             };
@@ -790,6 +791,7 @@ impl DownloadManager {
             let mut persist_tick = 0u32;
             let mut grad_tick = 0u32;
             let mut grad_prev_speed = 0.0f64;
+            let mut grad_flat_ticks = 0u8;
             let mut grad_settled = initial_active >= max_allowed || speed_limit_bps > 0 || host_prof.optimal_conns.is_some();
             let mut learned_opt = host_prof.optimal_conns;
 
@@ -817,27 +819,31 @@ impl DownloadManager {
                     grad_settled = true;
                     let capped = active_limit.load(Ordering::Relaxed).max(2) as u8;
                     learned_opt = Some(capped);
-                } else if !grad_settled && grad_tick >= 3 && grad_tick % 3 == 0 && ema_speed > 1024.0 {
+                } else if !grad_settled && grad_tick >= 2 && grad_tick % 2 == 0 && ema_speed > 1024.0 {
                     let cur_lim = active_limit.load(Ordering::Relaxed);
                     if grad_prev_speed <= 1.0 {
                         grad_prev_speed = ema_speed;
-                        let next_lim = (cur_lim + 4).min(max_allowed);
+                        let next_lim = (cur_lim + 8).min(max_allowed);
                         active_limit.store(next_lim, Ordering::Release);
                         if next_lim >= max_allowed {
                             grad_settled = true;
                             learned_opt = Some(next_lim as u8);
                         }
-                    } else if ema_speed >= grad_prev_speed * 1.04 {
+                    } else if ema_speed >= grad_prev_speed * 1.01 {
                         grad_prev_speed = ema_speed;
-                        let next_lim = (cur_lim + 4).min(max_allowed);
+                        grad_flat_ticks = 0;
+                        let next_lim = (cur_lim + 8).min(max_allowed);
                         active_limit.store(next_lim, Ordering::Release);
                         learned_opt = Some(next_lim as u8);
                         if next_lim >= max_allowed {
                             grad_settled = true;
                         }
                     } else {
-                        grad_settled = true;
-                        learned_opt = Some(cur_lim as u8);
+                        grad_flat_ticks = grad_flat_ticks.saturating_add(1);
+                        if grad_flat_ticks >= 2 {
+                            grad_settled = true;
+                            learned_opt = Some(cur_lim as u8);
+                        }
                     }
                 }
 
@@ -1614,7 +1620,7 @@ impl DiskWriterHandle {
         }
         drop(f0);
 
-        let recycle = Arc::new(crossbeam_dummy::RecycleQueue::new(40, WRITE_BUFFER_SIZE + 256 * 1024));
+        let recycle = Arc::new(crossbeam_dummy::RecycleQueue::new(24, WRITE_BUFFER_SIZE + 256 * 1024));
         let mut write_txs = Vec::with_capacity(DISK_WRITER_THREADS);
         let mut tasks = Vec::with_capacity(DISK_WRITER_THREADS);
 
@@ -2274,8 +2280,8 @@ async fn download_range_fast(
         if pool.current_range(worker_idx).is_none() {
             break;
         }
-        if buffer.capacity().saturating_sub(buffer.len()) < 64 * 1024 {
-            buffer.reserve(256 * 1024);
+        if buffer.capacity().saturating_sub(buffer.len()) < 256 * 1024 {
+            buffer.reserve(512 * 1024);
         }
         let prev_len = buffer.len();
         let n = tokio::select! {
@@ -2413,6 +2419,7 @@ async fn open_fast_stream(
     }
     .map_err(|e| format!("Parça {worker_idx} soket hatası: {e}"))?;
 
+    let _ = sock.set_recv_buffer_size(4 * 1024 * 1024);
     let _ = sock.set_send_buffer_size(256 * 1024);
     let _ = sock.set_nodelay(true);
 

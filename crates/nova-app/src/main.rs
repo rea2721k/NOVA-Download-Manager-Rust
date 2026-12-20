@@ -287,7 +287,7 @@ impl NovaApp {
                             .iter()
                             .find(|i| {
                                 matches!(i.status, DownloadStatus::Downloading | DownloadStatus::Probing)
-                                    && (!self.known_ids.contains(&i.id) || !self.prev_active_ids.contains(&i.id))
+                                    && !self.known_ids.contains(&i.id)
                             })
                             .map(|i| i.id.clone())
                     };
@@ -4113,6 +4113,25 @@ fn main() -> eframe::Result<()> {
     if let Some(pos) = args.iter().position(|a| a == "--detail") {
         if let Some(target_id) = args.get(pos + 1).cloned() {
             let auto_close = args.iter().any(|a| a == "--auto");
+            #[cfg(windows)]
+            {
+                use windows_sys::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
+                use windows_sys::Win32::System::Threading::CreateMutexW;
+                let safe_id: String = target_id
+                    .chars()
+                    .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+                    .collect();
+                let mutex_name: Vec<u16> = format!("Local\\NOVA_DETAIL_POPUP_{safe_id}")
+                    .encode_utf16()
+                    .chain(std::iter::once(0))
+                    .collect();
+                unsafe {
+                    let _handle = CreateMutexW(std::ptr::null(), 1, mutex_name.as_ptr());
+                    if GetLastError() == ERROR_ALREADY_EXISTS {
+                        return Ok(());
+                    }
+                }
+            }
             let viewport = egui::ViewportBuilder::default()
                 .with_title("NOVA İndirme")
                 .with_inner_size([560.0, 560.0])

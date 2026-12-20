@@ -56,6 +56,27 @@ pub fn launch_ui_detached() -> Result<(), String> {
 }
 
 pub fn launch_detail_detached(id: &str, auto_close: bool) -> Result<(), String> {
+    // Debounce rapid duplicate spawns (e.g. nova-agent + nova-app racing on the same download id)
+    if auto_close {
+        let safe_id: String = id
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+            .collect();
+        let stamp_path = nova_core::data_dir().join(format!("popup_{safe_id}.stamp"));
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        if let Ok(prev_txt) = std::fs::read_to_string(&stamp_path) {
+            if let Ok(prev_ms) = prev_txt.trim().parse::<u64>() {
+                if now_ms.saturating_sub(prev_ms) < 4000 {
+                    return Ok(());
+                }
+            }
+        }
+        let _ = std::fs::write(&stamp_path, now_ms.to_string());
+    }
+
     let exe = find_sibling_exe("nova.exe")
         .ok_or_else(|| "nova.exe bulunamadı".to_string())?;
     let mut cmd = Command::new(exe);
