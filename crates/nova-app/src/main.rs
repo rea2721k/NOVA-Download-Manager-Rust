@@ -4116,7 +4116,14 @@ fn main() -> eframe::Result<()> {
             #[cfg(windows)]
             {
                 use windows_sys::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
-                use windows_sys::Win32::System::Threading::CreateMutexW;
+                #[link(name = "kernel32")]
+                extern "system" {
+                    fn CreateMutexW(
+                        lp_mutex_attributes: *const std::ffi::c_void,
+                        b_initial_owner: i32,
+                        lp_name: *const u16,
+                    ) -> *mut std::ffi::c_void;
+                }
                 let safe_id: String = target_id
                     .chars()
                     .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')

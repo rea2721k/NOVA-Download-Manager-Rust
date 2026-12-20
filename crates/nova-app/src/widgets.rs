@@ -46,7 +46,7 @@ pub fn draw_nova_logo(ui: &mut Ui, size: f32) {
     p.add(egui::Shape::convex_polygon(
         outer.clone(),
         Color32::from_rgb(26, 26, 38),
-        Stroke::new(1.5, theme::ACCENT_CYAN),
+        Stroke::new(1.5f32, theme::ACCENT_CYAN),
     ));
     let u = size * 0.24;
     let sw = (size * 0.085).max(2.0);
