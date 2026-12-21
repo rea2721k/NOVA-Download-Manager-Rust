@@ -582,6 +582,13 @@ impl NovaApp {
 
 impl eframe::App for NovaApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        {
+            use std::sync::atomic::{AtomicBool, Ordering};
+            static CENTERED_ONCE: AtomicBool = AtomicBool::new(false);
+            if !CENTERED_ONCE.swap(true, Ordering::Relaxed) {
+                force_center_on_primary_monitor("NOVA Download Manager");
+            }
+        }
         self.process_events();
         if self.update_ready_restart {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -3822,22 +3829,12 @@ impl eframe::App for DetailPopupApp {
 
         ctx.set_zoom_factor(self.settings.ui_scale.clamp(0.85, 1.35));
         let lang = self.settings.language;
-        let mut auto_close_remaining: Option<u64> = None;
+        let auto_close_remaining: Option<u64> = None;
 
         if let Some(ref item) = self.item {
-            if self.auto_close && item.status == DownloadStatus::Cancelled {
+            if self.auto_close && matches!(item.status, DownloadStatus::Completed | DownloadStatus::Cancelled) {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 return;
-            }
-            if self.auto_close && item.status == DownloadStatus::Completed {
-                let done_t = *self.completed_at.get_or_insert_with(Instant::now);
-                let elapsed_done = done_t.elapsed().as_secs_f32();
-                if elapsed_done >= 3.0 {
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                    return;
-                }
-                auto_close_remaining = Some((3.0 - elapsed_done).ceil() as u64);
-                ctx.request_repaint_after(Duration::from_millis(200));
             }
             let pct = (item.progress() * 100.0).round() as u32;
             let title = if item.status == DownloadStatus::Downloading && item.speed_bps > 1.0 {
@@ -4350,6 +4347,111 @@ fn primary_monitor_centered_pos(_win_w: f32, _win_h: f32, _cascade_idx: u32) -> 
     None
 }
 
+#[cfg(windows)]
+fn force_center_on_primary_monitor(title: &str) {
+    #[repr(C)]
+    #[derive(Default)]
+    struct Rect {
+        left: i32,
+        top: i32,
+        right: i32,
+        bottom: i32,
+    }
+    #[link(name = "user32")]
+    extern "system" {
+        fn FindWindowW(lp_class_name: *const u16, lp_window_name: *const u16) -> *mut std::ffi::c_void;
+        fn GetWindowRect(hwnd: *mut std::ffi::c_void, lp_rect: *mut Rect) -> i32;
+        fn SystemParametersInfoW(
+            ui_action: u32,
+            ui_param: u32,
+            pv_param: *mut Rect,
+            f_win_ini: u32,
+        ) -> i32;
+        fn SetWindowPos(
+            hwnd: *mut std::ffi::c_void,
+            hwnd_insert_after: *mut std::ffi::c_void,
+            x: i32,
+            y: i32,
+            cx: i32,
+            cy: i32,
+            u_flags: u32,
+        ) -> i32;
+    }
+    const SPI_GETWORKAREA: u32 = 0x0030;
+    const SWP_NOSIZE: u32 = 0x0001;
+    const SWP_NOZORDER: u32 = 0x0004;
+    const SWP_NOACTIVATE: u32 = 0x0010;
+    let wide: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe {
+        let hwnd = FindWindowW(std::ptr::null(), wide.as_ptr());
+        if hwnd.is_null() {
+            return;
+        }
+        let mut wr = Rect::default();
+        let mut area = Rect::default();
+        if GetWindowRect(hwnd, &mut wr) == 0 || SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut area, 0) == 0 {
+            return;
+        }
+        let win_w = (wr.right - wr.left).max(200);
+        let win_h = (wr.bottom - wr.top).max(200);
+        let area_w = area.right - area.left;
+        let area_h = area.bottom - area.top;
+        let x = area.left + (area_w - win_w) / 2;
+        let y = area.top + (area_h - win_h) / 2;
+        let x = x.clamp(area.left, (area.right - win_w).max(area.left));
+        let y = y.clamp(area.top, (area.bottom - win_h).max(area.top));
+        SetWindowPos(hwnd, std::ptr::null_mut(), x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+}
+
+#[cfg(not(windows))]
+fn force_center_on_primary_monitor(_title: &str) {}
+
+#[cfg(windows)]
+fn acquire_main_single_instance() -> bool {
+    use windows_sys::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateMutexW(
+            lp_mutex_attributes: *const std::ffi::c_void,
+            b_initial_owner: i32,
+            lp_name: *const u16,
+        ) -> *mut std::ffi::c_void;
+    }
+    #[link(name = "user32")]
+    extern "system" {
+        fn FindWindowW(lp_class_name: *const u16, lp_window_name: *const u16) -> *mut std::ffi::c_void;
+        fn ShowWindow(hwnd: *mut std::ffi::c_void, n_cmd_show: i32) -> i32;
+        fn SetForegroundWindow(hwnd: *mut std::ffi::c_void) -> i32;
+    }
+    const SW_RESTORE: i32 = 9;
+    let mutex_name: Vec<u16> = "Local\NOVA_MAIN_WINDOW_SINGLE_INSTANCE"
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    unsafe {
+        let _handle = CreateMutexW(std::ptr::null(), 1, mutex_name.as_ptr());
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            let title: Vec<u16> = "NOVA Download Manager"
+                .encode_utf16()
+                .chain(std::iter::once(0))
+                .collect();
+            let hwnd = FindWindowW(std::ptr::null(), title.as_ptr());
+            if !hwnd.is_null() {
+                ShowWindow(hwnd, SW_RESTORE);
+                SetForegroundWindow(hwnd);
+            }
+            return false;
+        }
+    }
+    true
+}
+
+#[cfg(not(windows))]
+fn acquire_main_single_instance() -> bool {
+    true
+}
+
 fn main() -> eframe::Result<()> {
     let args: Vec<String> = std::env::args().collect();
     if let Some(pos) = args.iter().position(|a| a == "--detail") {
@@ -4410,6 +4512,9 @@ fn main() -> eframe::Result<()> {
         }
     }
 
+    if !acquire_main_single_instance() {
+        return Ok(());
+    }
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("NOVA Download Manager")
         .with_inner_size([1280.0, 780.0])
