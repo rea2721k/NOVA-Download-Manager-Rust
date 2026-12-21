@@ -11,21 +11,78 @@ const startBtn = document.getElementById('startBtn');
 const stopBtn = document.getElementById('stopBtn');
 const copyBtn = document.getElementById('copyBtn');
 const txtBtn = document.getElementById('txtBtn');
+const clearUrlsBtn = document.getElementById('clearUrlsBtn');
 const totalCountEl = document.getElementById('totalCount');
+const totalMiniEl = document.getElementById('totalMini');
 const progressCountEl = document.getElementById('progressCount');
 const statusTextEl = document.getElementById('statusText');
+const versionSub = document.getElementById('versionSub');
+const versionWarn = document.getElementById('versionWarn');
 const connBadge = document.getElementById('connBadge');
+const connText = document.getElementById('connText');
 const openNovaBtn = document.getElementById('openNovaBtn');
 const autoInterceptToggle = document.getElementById('autoInterceptToggle');
 const minSizeInput = document.getElementById('minSizeInput');
 const excludedHostsInput = document.getElementById('excludedHostsInput');
+const toggleSiteBtn = document.getElementById('toggleSiteBtn');
+const toggleSettingsBtn = document.getElementById('toggleSettingsBtn');
+const toggleResultsBtn = document.getElementById('toggleResultsBtn');
+const settingsDrawer = document.getElementById('settingsDrawer');
+const resultsDrawer = document.getElementById('resultsDrawer');
+const tabLinksBtn = document.getElementById('tabLinksBtn');
+const tabOutputBtn = document.getElementById('tabOutputBtn');
+const tabLinksPanel = document.getElementById('tabLinksPanel');
+const tabOutputPanel = document.getElementById('tabOutputPanel');
 const urlBox = document.getElementById('urlBox');
 const logEl = document.getElementById('log');
 
+const extVersion = (chrome.runtime.getManifest && chrome.runtime.getManifest().version) || '2.29.0';
 let scannedLinks = [];
 let selectedIndices = new Set();
 let collectedUrls = [];
 let isCurrentlyRunning = false;
+let currentHost = '';
+
+function setDrawer(drawer, btn, open) {
+  drawer.classList.toggle('open', open);
+  btn.classList.toggle('active', open);
+}
+
+toggleSettingsBtn.addEventListener('click', () => {
+  setDrawer(settingsDrawer, toggleSettingsBtn, !settingsDrawer.classList.contains('open'));
+});
+toggleResultsBtn.addEventListener('click', () => {
+  setDrawer(resultsDrawer, toggleResultsBtn, !resultsDrawer.classList.contains('open'));
+});
+
+function switchTab(name) {
+  const showOutput = name === 'output';
+  tabLinksBtn.classList.toggle('active', !showOutput);
+  tabOutputBtn.classList.toggle('active', showOutput);
+  tabLinksPanel.classList.toggle('active', !showOutput);
+  tabOutputPanel.classList.toggle('active', showOutput);
+}
+tabLinksBtn.addEventListener('click', () => switchTab('links'));
+tabOutputBtn.addEventListener('click', () => switchTab('output'));
+
+function parseExcludedHosts() {
+  return excludedHostsInput.value.split(',').map(s => s.trim().toLowerCase()).filter(Boolean);
+}
+
+function updateSiteToggleUI() {
+  if (!currentHost) {
+    toggleSiteBtn.disabled = true;
+    toggleSiteBtn.textContent = 'Site';
+    toggleSiteBtn.classList.remove('excluded');
+    return;
+  }
+  const hosts = parseExcludedHosts();
+  const isExcluded = hosts.some(h => currentHost === h || currentHost.endsWith('.' + h));
+  toggleSiteBtn.disabled = false;
+  toggleSiteBtn.textContent = isExcluded ? 'İzin Ver' : 'Hariç Tut';
+  toggleSiteBtn.classList.toggle('excluded', isExcluded);
+  toggleSiteBtn.title = isExcluded ? `${currentHost} izin ver` : `${currentHost} hariç tut`;
+}
 
 function getShortName(url, idx) {
   try {
@@ -36,24 +93,45 @@ function getShortName(url, idx) {
   }
 }
 
-function updateConnectionBadge(connected) {
-  connBadge.textContent = connected ? 'NOVA Bağlı' : 'NOVA Kapalı';
-  connBadge.className = 'conn-badge ' + (connected ? 'conn-ok' : 'conn-err');
+function updateConnectionUI(res) {
+  const connected = !!(res && (res.agentConnected ?? res.desktopConnected));
+  connBadge.className = 'dot-pill ' + (connected ? 'ok' : 'err');
+  connText.textContent = connected ? 'Bağlı' : 'Kapalı';
+
+  const activeCount = res ? (res.activeCount ?? res.active_count) : null;
+  let agentVer = null;
+  if (res && typeof res.message === 'string') {
+    const m = res.message.match(/v(\d+\.\d+\.\d+)/i);
+    if (m) agentVer = m[1];
+  }
+
+  if (connected) {
+    const activeTxt = typeof activeCount === 'number' && activeCount > 0 ? ` • ${activeCount} aktif` : '';
+    versionSub.textContent = `v${extVersion}${activeTxt}`;
+    if (agentVer && agentVer !== extVersion) {
+      versionWarn.textContent = `Sürüm farkı: Eklenti v${extVersion} / Agent v${agentVer}`;
+      versionWarn.classList.add('show');
+    } else {
+      versionWarn.classList.remove('show');
+    }
+  } else {
+    versionSub.textContent = `v${extVersion}`;
+    versionWarn.classList.remove('show');
+  }
 }
-connBadge.style.cursor = 'pointer';
-connBadge.title = 'Bağlantıyı Yeniden Kontrol Et';
-connBadge.addEventListener('click', () => {
-  connBadge.textContent = 'Kontrol...';
-  api.runtime.sendMessage({ action: 'PING_NOVA' }, (res) => {
-    updateConnectionBadge(!!(res && (res.agentConnected ?? res.desktopConnected)));
-  });
-});
+
+function pingNova() {
+  connText.textContent = '...';
+  chrome.runtime.sendMessage({ action: 'PING_NOVA' }, updateConnectionUI);
+}
+connBadge.addEventListener('click', pingNova);
 
 function updateSelectionUI() {
   const total = scannedLinks.length;
   const selCount = selectedIndices.size;
   totalCountEl.textContent = `${total} / ${selCount}`;
-  sendNovaBtn.textContent = `Çözümle ve NOVA'ya Gönder (${selCount})`;
+  totalMiniEl.textContent = `${total}`;
+  sendNovaBtn.textContent = `Gönder (${selCount})`;
   sendNovaBtn.disabled = isCurrentlyRunning || selCount === 0;
   startBtn.disabled = isCurrentlyRunning || selCount === 0;
   applyRangeBtn.disabled = isCurrentlyRunning || total === 0;
@@ -63,12 +141,13 @@ function updateSelectionUI() {
 
 function renderLinkList() {
   if (!scannedLinks.length) {
-    linkListEl.innerHTML = '<div style="color:#64748b;padding:6px;">Önce sayfadaki linkleri tarayın.</div>';
+    linkListEl.innerHTML = '<div style="color:#64748b;padding:8px 6px;">Henüz link taranmadı.</div>';
     updateSelectionUI();
     return;
   }
 
   linkListEl.innerHTML = '';
+  const frag = document.createDocumentFragment();
   scannedLinks.forEach((url, idx) => {
     const label = document.createElement('label');
     label.className = 'link-item';
@@ -78,6 +157,7 @@ function renderLinkList() {
     cb.type = 'checkbox';
     cb.checked = selectedIndices.has(idx);
     cb.disabled = isCurrentlyRunning;
+    cb.style.margin = '0';
     cb.addEventListener('change', (e) => {
       if (e.target.checked) selectedIndices.add(idx);
       else selectedIndices.delete(idx);
@@ -90,9 +170,9 @@ function renderLinkList() {
 
     label.appendChild(cb);
     label.appendChild(span);
-    linkListEl.appendChild(label);
+    frag.appendChild(label);
   });
-
+  linkListEl.appendChild(frag);
   updateSelectionUI();
 }
 
@@ -105,32 +185,45 @@ function renderState(state) {
 
   progressCountEl.textContent = `${done} / ${targetTotal}`;
   statusTextEl.textContent = state.running ? 'Çözümleniyor...' : (state.status || 'Hazır');
-  if (typeof (state.agentConnected ?? state.desktopConnected) === 'boolean') {
-    updateConnectionBadge((state.agentConnected ?? state.desktopConnected));
+  if (typeof (state.agentConnected ?? state.desktopConnected) === 'boolean' && !state.running) {
+    const connected = !!(state.agentConnected ?? state.desktopConnected);
+    connBadge.className = 'dot-pill ' + (connected ? 'ok' : 'err');
+    connText.textContent = connected ? 'Bağlı' : 'Kapalı';
   }
 
   stopBtn.disabled = !state.running;
   scanBtn.disabled = state.running;
   copyBtn.disabled = collectedUrls.length === 0;
   txtBtn.disabled = collectedUrls.length === 0;
+  clearUrlsBtn.disabled = collectedUrls.length === 0;
   urlBox.value = collectedUrls.join('\n');
 
   if (Array.isArray(state.logs)) {
     logEl.innerHTML = '';
-    state.logs.slice(-40).forEach(item => {
+    const frag = document.createDocumentFragment();
+    state.logs.slice(-60).forEach(item => {
       const div = document.createElement('div');
       div.className = item.type || '';
       div.textContent = item.text;
-      logEl.appendChild(div);
+      frag.appendChild(div);
     });
+    logEl.appendChild(frag);
     logEl.scrollTop = logEl.scrollHeight;
   }
 
+  if (isCurrentlyRunning) setDrawer(resultsDrawer, toggleResultsBtn, true);
   renderLinkList();
 }
 
-chrome.runtime.sendMessage({ action: 'PING_NOVA' }, (res) => {
-  updateConnectionBadge(!!(res && (res.agentConnected ?? res.desktopConnected)));
+versionSub.textContent = `v${extVersion}`;
+pingNova();
+
+chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
+  const tab = tabs && tabs[0];
+  if (tab && tab.url && /^https?:/i.test(tab.url)) {
+    try { currentHost = new URL(tab.url).hostname.toLowerCase(); } catch {}
+  }
+  updateSiteToggleUI();
 });
 
 chrome.storage.local.get(['novaState', 'novaLinks', 'novaSelected', 'novaFilter', 'novaAutoIntercept', 'novaMinSizeMb', 'novaExcludedHosts'], (res) => {
@@ -145,8 +238,9 @@ chrome.storage.local.get(['novaState', 'novaLinks', 'novaSelected', 'novaFilter'
     : new Set(scannedLinks.map((_, i) => i));
   if (typeof res.novaFilter === 'string') filterInput.value = res.novaFilter;
   autoInterceptToggle.checked = !!res.novaAutoIntercept;
-  if (minSizeInput) minSizeInput.value = Number(res.novaMinSizeMb || 0);
-  if (excludedHostsInput && typeof res.novaExcludedHosts === 'string') excludedHostsInput.value = res.novaExcludedHosts;
+  minSizeInput.value = Number(res.novaMinSizeMb || 0);
+  if (typeof res.novaExcludedHosts === 'string') excludedHostsInput.value = res.novaExcludedHosts;
+  updateSiteToggleUI();
 
   renderState(res.novaState || {
     total: selectedIndices.size,
@@ -163,18 +257,32 @@ chrome.storage.onChanged.addListener((changes) => {
 autoInterceptToggle.addEventListener('change', () => {
   chrome.storage.local.set({ novaAutoIntercept: autoInterceptToggle.checked });
 });
-if (minSizeInput) {
-  minSizeInput.addEventListener('change', () => {
-    const v = Math.max(0, Number(minSizeInput.value) || 0);
-    minSizeInput.value = v;
-    chrome.storage.local.set({ novaMinSizeMb: v });
-  });
-}
-if (excludedHostsInput) {
-  excludedHostsInput.addEventListener('change', () => {
-    chrome.storage.local.set({ novaExcludedHosts: excludedHostsInput.value.trim() });
-  });
-}
+minSizeInput.addEventListener('change', () => {
+  const v = Math.max(0, Number(minSizeInput.value) || 0);
+  minSizeInput.value = v;
+  chrome.storage.local.set({ novaMinSizeMb: v });
+});
+excludedHostsInput.addEventListener('change', () => {
+  chrome.storage.local.set({ novaExcludedHosts: excludedHostsInput.value.trim() });
+  updateSiteToggleUI();
+});
+excludedHostsInput.addEventListener('input', updateSiteToggleUI);
+
+toggleSiteBtn.addEventListener('click', () => {
+  if (!currentHost) return;
+  const hosts = parseExcludedHosts();
+  const isExcluded = hosts.some(h => currentHost === h || currentHost.endsWith('.' + h));
+  const next = isExcluded
+    ? hosts.filter(h => !(currentHost === h || currentHost.endsWith('.' + h)))
+    : Array.from(new Set([...hosts, currentHost]));
+  excludedHostsInput.value = next.join(', ');
+  chrome.storage.local.set({ novaExcludedHosts: excludedHostsInput.value });
+  updateSiteToggleUI();
+});
+
+filterInput.addEventListener('keydown', (e) => {
+  if (e.key === 'Enter' && !scanBtn.disabled) scanBtn.click();
+});
 
 scanBtn.addEventListener('click', async () => {
   const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
@@ -195,7 +303,7 @@ scanBtn.addEventListener('click', async () => {
           'workupload.com', 'filebin.net', 'catbox.moe', 'terabox.com', 'katfile.com', 'nitroflare.com',
           'turbobit.net', 'modsfire.com', 'drive.google.com', 'dropbox.com', 'sourceforge.net'
         ];
-        const fileExtRegex = /\.(rar|zip|7z|tar|gz|iso|exe|bin|mp4|mkv|msi|pdf|apk|part)(\?.*|#.*)?$/i;
+        const fileExtRegex = /\.(rar|zip|7z|tar|gz|xz|bz2|zst|iso|exe|bin|mp4|mkv|webm|mp3|flac|msi|pdf|apk|part)(\?.*|#.*)?$/i;
         const staticExtRegex = /\.(css|js|mjs|svg|ico|woff2?|ttf|eot|png|jpe?g|webp|gif)(\?.*)?$/i;
         const seen = new Set();
         const urls = [];
@@ -223,9 +331,7 @@ scanBtn.addEventListener('click', async () => {
           }
         };
 
-        for (const a of document.querySelectorAll('a[href]')) {
-          consider(a.href);
-        }
+        for (const a of document.querySelectorAll('a[href]')) consider(a.href);
         for (const el of document.querySelectorAll('textarea, pre, code')) {
           const txt = el.value || el.textContent || '';
           const matches = txt.match(/https?:\/\/[^\s"'<>]+/g) || [];
@@ -233,10 +339,7 @@ scanBtn.addEventListener('click', async () => {
         }
         if (urls.length === 0 && fallbackExternal.length > 0) {
           for (const u of fallbackExternal) {
-            if (!seen.has(u)) {
-              seen.add(u);
-              urls.push(u);
-            }
+            if (!seen.has(u)) { seen.add(u); urls.push(u); }
           }
         }
         return urls;
@@ -249,6 +352,8 @@ scanBtn.addEventListener('click', async () => {
     rangeStart.max = scannedLinks.length || 1;
     rangeEnd.value = scannedLinks.length || 1;
     rangeEnd.max = scannedLinks.length || 1;
+    setDrawer(resultsDrawer, toggleResultsBtn, true);
+    switchTab('links');
 
     await chrome.storage.local.set({
       novaLinks: scannedLinks,
@@ -257,13 +362,15 @@ scanBtn.addEventListener('click', async () => {
         total: scannedLinks.length,
         collectedUrls: [],
         running: false,
-        status: scannedLinks.length ? 'Hazır' : 'Link bulunamadı',
+        status: scannedLinks.length ? `${scannedLinks.length} link bulundu` : 'Link bulunamadı',
         logs: [{ text: `${scannedLinks.length} adet bağlantı bulundu.` }]
       }
     });
   } catch (err) {
     statusTextEl.textContent = 'Tarama hatası';
     logEl.textContent = `Hata: ${err.message}`;
+    setDrawer(resultsDrawer, toggleResultsBtn, true);
+    switchTab('output');
   }
 });
 
@@ -303,22 +410,35 @@ function getChosenLinks() {
 
 sendNovaBtn.addEventListener('click', () => {
   const chosen = getChosenLinks();
-  if (chosen.length) chrome.runtime.sendMessage({ action: 'START', links: chosen, sendToNova: true });
+  if (chosen.length) {
+    setDrawer(resultsDrawer, toggleResultsBtn, true);
+    switchTab('output');
+    chrome.runtime.sendMessage({ action: 'START', links: chosen, sendToNova: true });
+  }
 });
 
 startBtn.addEventListener('click', () => {
   const chosen = getChosenLinks();
-  if (chosen.length) chrome.runtime.sendMessage({ action: 'START', links: chosen, sendToNova: false });
+  if (chosen.length) {
+    setDrawer(resultsDrawer, toggleResultsBtn, true);
+    switchTab('output');
+    chrome.runtime.sendMessage({ action: 'START', links: chosen, sendToNova: false });
+  }
 });
 
 stopBtn.addEventListener('click', () => chrome.runtime.sendMessage({ action: 'STOP' }));
 
 copyBtn.addEventListener('click', async () => {
   if (!collectedUrls.length) return;
-  await navigator.clipboard.writeText(collectedUrls.join('\n'));
+  try {
+    await navigator.clipboard.writeText(collectedUrls.join('\n'));
+  } catch {
+    urlBox.select();
+    document.execCommand('copy');
+  }
   const orig = copyBtn.textContent;
-  copyBtn.textContent = 'Kopyalandı!';
-  setTimeout(() => { copyBtn.textContent = orig; }, 1500);
+  copyBtn.textContent = 'Kopyalandı';
+  setTimeout(() => { copyBtn.textContent = orig; }, 1400);
 });
 
 txtBtn.addEventListener('click', () => {
@@ -332,6 +452,19 @@ txtBtn.addEventListener('click', () => {
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 });
 
+clearUrlsBtn.addEventListener('click', () => {
+  collectedUrls = [];
+  chrome.storage.local.set({
+    novaState: {
+      total: selectedIndices.size,
+      collectedUrls: [],
+      running: false,
+      status: 'Temizlendi',
+      logs: [{ text: 'Liste temizlendi.' }]
+    }
+  });
+});
+
 openNovaBtn.addEventListener('click', () => {
-  api.runtime.sendMessage({ action: 'OPEN_NOVA' });
+  chrome.runtime.sendMessage({ action: 'OPEN_NOVA' });
 });

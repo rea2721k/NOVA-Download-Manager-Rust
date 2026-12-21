@@ -172,6 +172,11 @@ impl DownloadManager {
         (items.clone(), total_speed)
     }
 
+    pub async fn get_download(&self, id: &str) -> Option<DownloadItem> {
+        let items = self.items.read().await;
+        items.iter().find(|i| i.id == id).cloned()
+    }
+
     pub async fn active_count(&self) -> usize {
         let items = self.items.read().await;
         items.iter().filter(|i| i.status.is_active()).count()
@@ -2473,7 +2478,7 @@ async fn download_range_segment_reqwest(
     }
 
     let range_header = format!("bytes={start_pos}-{target_end}");
-    let mut req = client.get(url).header(RANGE, range_header);
+    let mut req = client.get(url).header(RANGE, range_header).header("Accept-Encoding", "identity");
     if let Some(r) = referrer {
         if let Ok(v) = HeaderValue::from_str(r) {
             req = req.header(REFERER, v);

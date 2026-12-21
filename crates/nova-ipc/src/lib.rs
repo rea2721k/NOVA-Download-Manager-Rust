@@ -75,6 +75,20 @@ pub fn launch_detail_detached(id: &str, auto_close: bool) -> Result<(), String> 
             }
         }
         let _ = std::fs::write(&stamp_path, now_ms.to_string());
+        if let Ok(entries) = std::fs::read_dir(nova_core::data_dir()) {
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().to_string();
+                if name.starts_with("popup_") && name.ends_with(".stamp") {
+                    if let Ok(txt) = std::fs::read_to_string(entry.path()) {
+                        if let Ok(ts) = txt.trim().parse::<u64>() {
+                            if now_ms.saturating_sub(ts) > 60_000 {
+                                let _ = std::fs::remove_file(entry.path());
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     let exe = find_sibling_exe("nova.exe")
@@ -173,8 +187,10 @@ where
         tokio::spawn(async move {
             let (read_half, mut write_half) = tokio::io::split(connected);
             let mut reader = AsyncBufReader::new(read_half);
+            const MAX_IPC_LINE_BYTES: usize = 16 * 1024 * 1024;
             let mut line = String::new();
-            if reader.read_line(&mut line).await.is_ok() && !line.trim().is_empty() {
+            let mut limited = tokio::io::AsyncReadExt::take(reader, MAX_IPC_LINE_BYTES as u64);
+            if limited.read_line(&mut line).await.is_ok() && !line.trim().is_empty() {
                 let resp = match serde_json::from_str::<IpcRequest>(line.trim()) {
                     Ok(req) => h(req).await,
                     Err(e) => IpcResponse::Error {

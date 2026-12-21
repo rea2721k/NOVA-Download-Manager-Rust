@@ -215,6 +215,10 @@ async fn handle_ipc(
                 total_speed_bps,
             }
         }
+        IpcRequest::GetDownload { id } => {
+            let item = mgr.get_download(&id).await;
+            IpcResponse::Download { item }
+        }
         IpcRequest::Enqueue {
             url,
             file_name,

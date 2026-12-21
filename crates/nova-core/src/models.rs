@@ -448,6 +448,7 @@ pub struct QuickFolder {
 pub enum IpcRequest {
     Ping,
     ListDownloads,
+    GetDownload { id: String },
     Enqueue {
         url: String,
         file_name: Option<String>,
@@ -487,6 +488,7 @@ pub enum IpcRequest {
 pub enum IpcResponse {
     Pong { version: String, active_count: usize },
     Downloads { items: Vec<DownloadItem>, total_speed_bps: f64 },
+    Download { item: Option<DownloadItem> },
     Enqueued { item: DownloadItem },
     BatchEnqueued { count: usize },
     Settings { settings: AppSettings },
@@ -501,4 +503,50 @@ pub enum IpcResponse {
     },
     HashResult { id: String, sha256: String },
     Error { message: String },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn file_category_classifies_compound_and_audio() {
+        assert_eq!(FileCategory::from_filename("backup.tar.gz"), FileCategory::Archives);
+        assert_eq!(FileCategory::from_filename("archive.tar.xz"), FileCategory::Archives);
+        assert_eq!(FileCategory::from_filename("track.flac"), FileCategory::Audio);
+        assert_eq!(FileCategory::from_filename("setup.msi"), FileCategory::Programs);
+        assert_eq!(FileCategory::from_filename("video.mkv"), FileCategory::Videos);
+        assert_eq!(FileCategory::from_filename("report.pdf"), FileCategory::Documents);
+    }
+
+    #[test]
+    fn ipc_get_download_roundtrip() {
+        let req = IpcRequest::GetDownload {
+            id: "abc-123".to_string(),
+        };
+        let json = serde_json::to_string(&req).expect("serialize request");
+        let back: IpcRequest = serde_json::from_str(&json).expect("deserialize request");
+        match back {
+            IpcRequest::GetDownload { id } => assert_eq!(id, "abc-123"),
+            _ => panic!("unexpected variant"),
+        }
+    }
+
+    #[test]
+    fn ipc_download_none_roundtrip() {
+        let resp = IpcResponse::Download { item: None };
+        let json = serde_json::to_string(&resp).expect("serialize response");
+        let back: IpcResponse = serde_json::from_str(&json).expect("deserialize response");
+        match back {
+            IpcResponse::Download { item } => assert!(item.is_none()),
+            _ => panic!("unexpected variant"),
+        }
+    }
+
+    #[test]
+    fn default_settings_has_positive_connections() {
+        let s = AppSettings::default();
+        assert!(s.default_connections >= 1);
+        assert!(s.max_concurrent_downloads >= 1);
+    }
 }
