@@ -4425,7 +4425,7 @@ fn acquire_main_single_instance() -> bool {
         fn SetForegroundWindow(hwnd: *mut std::ffi::c_void) -> i32;
     }
     const SW_RESTORE: i32 = 9;
-    let mutex_name: Vec<u16> = "Local\NOVA_MAIN_WINDOW_SINGLE_INSTANCE"
+    let mutex_name: Vec<u16> = r"Local\NOVA_MAIN_WINDOW_SINGLE_INSTANCE"
         .encode_utf16()
         .chain(std::iter::once(0))
         .collect();
