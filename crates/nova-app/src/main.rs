@@ -583,10 +583,16 @@ impl NovaApp {
 impl eframe::App for NovaApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         {
-            use std::sync::atomic::{AtomicBool, Ordering};
-            static CENTERED_ONCE: AtomicBool = AtomicBool::new(false);
-            if !CENTERED_ONCE.swap(true, Ordering::Relaxed) {
-                force_center_on_primary_monitor("NOVA Download Manager");
+            use std::sync::atomic::{AtomicU8, Ordering};
+            static CENTER_TRIES: AtomicU8 = AtomicU8::new(0);
+            let tries = CENTER_TRIES.load(Ordering::Relaxed);
+            if tries < 8 {
+                CENTER_TRIES.store(tries + 1, Ordering::Relaxed);
+                if force_center_on_primary_monitor("NOVA Download Manager", ctx) {
+                    if tries >= 3 {
+                        CENTER_TRIES.store(8, Ordering::Relaxed);
+                    }
+                }
             }
         }
         self.process_events();
@@ -3824,6 +3830,9 @@ impl eframe::App for DetailPopupApp {
                 )));
                 ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
             }
+            if !self.prev_title.is_empty() {
+                force_center_on_primary_monitor(&self.prev_title, ctx);
+            }
             self.focus_frames -= 1;
         }
 
@@ -4348,25 +4357,33 @@ fn primary_monitor_centered_pos(_win_w: f32, _win_h: f32, _cascade_idx: u32) -> 
 }
 
 #[cfg(windows)]
-fn force_center_on_primary_monitor(title: &str) {
+fn force_center_on_primary_monitor(title: &str, ctx: &egui::Context) -> bool {
     #[repr(C)]
-    #[derive(Default)]
+    #[derive(Default, Copy, Clone)]
     struct Rect {
         left: i32,
         top: i32,
         right: i32,
         bottom: i32,
     }
+    #[repr(C)]
+    struct Point {
+        x: i32,
+        y: i32,
+    }
+    #[repr(C)]
+    struct MonitorInfo {
+        cb_size: u32,
+        rc_monitor: Rect,
+        rc_work: Rect,
+        dw_flags: u32,
+    }
     #[link(name = "user32")]
     extern "system" {
         fn FindWindowW(lp_class_name: *const u16, lp_window_name: *const u16) -> *mut std::ffi::c_void;
         fn GetWindowRect(hwnd: *mut std::ffi::c_void, lp_rect: *mut Rect) -> i32;
-        fn SystemParametersInfoW(
-            ui_action: u32,
-            ui_param: u32,
-            pv_param: *mut Rect,
-            f_win_ini: u32,
-        ) -> i32;
+        fn MonitorFromPoint(pt: Point, dw_flags: u32) -> *mut std::ffi::c_void;
+        fn GetMonitorInfoW(hmonitor: *mut std::ffi::c_void, lpmi: *mut MonitorInfo) -> i32;
         fn SetWindowPos(
             hwnd: *mut std::ffi::c_void,
             hwnd_insert_after: *mut std::ffi::c_void,
@@ -4377,35 +4394,68 @@ fn force_center_on_primary_monitor(title: &str) {
             u_flags: u32,
         ) -> i32;
     }
-    const SPI_GETWORKAREA: u32 = 0x0030;
+    const MONITOR_DEFAULTTOPRIMARY: u32 = 1;
     const SWP_NOSIZE: u32 = 0x0001;
     const SWP_NOZORDER: u32 = 0x0004;
-    const SWP_NOACTIVATE: u32 = 0x0010;
+    const SWP_SHOWWINDOW: u32 = 0x0040;
+
+    let mut area = Rect::default();
+    let got_area = unsafe {
+        let hmon = MonitorFromPoint(Point { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
+        if hmon.is_null() {
+            false
+        } else {
+            let mut mi = MonitorInfo {
+                cb_size: std::mem::size_of::<MonitorInfo>() as u32,
+                rc_monitor: Rect::default(),
+                rc_work: Rect::default(),
+                dw_flags: 0,
+            };
+            if GetMonitorInfoW(hmon, &mut mi) != 0 {
+                area = mi.rc_work;
+                true
+            } else {
+                false
+            }
+        }
+    };
+    if !got_area {
+        return false;
+    }
+
     let wide: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
     unsafe {
         let hwnd = FindWindowW(std::ptr::null(), wide.as_ptr());
         if hwnd.is_null() {
-            return;
+            return false;
         }
         let mut wr = Rect::default();
-        let mut area = Rect::default();
-        if GetWindowRect(hwnd, &mut wr) == 0 || SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut area, 0) == 0 {
-            return;
+        if GetWindowRect(hwnd, &mut wr) == 0 {
+            return false;
         }
-        let win_w = (wr.right - wr.left).max(200);
-        let win_h = (wr.bottom - wr.top).max(200);
+        let win_w = wr.right - wr.left;
+        let win_h = wr.bottom - wr.top;
+        if win_w < 120 || win_h < 120 {
+            return false;
+        }
         let area_w = area.right - area.left;
         let area_h = area.bottom - area.top;
-        let x = area.left + (area_w - win_w) / 2;
-        let y = area.top + (area_h - win_h) / 2;
-        let x = x.clamp(area.left, (area.right - win_w).max(area.left));
-        let y = y.clamp(area.top, (area.bottom - win_h).max(area.top));
-        SetWindowPos(hwnd, std::ptr::null_mut(), x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+        let x = (area.left + (area_w - win_w) / 2).clamp(area.left, (area.right - win_w).max(area.left));
+        let y = (area.top + (area_h - win_h) / 2).clamp(area.top, (area.bottom - win_h).max(area.top));
+        let ok = SetWindowPos(hwnd, std::ptr::null_mut(), x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_SHOWWINDOW) != 0;
+        let ppp = ctx.pixels_per_point().max(0.5);
+        ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(egui::Pos2::new(
+            x as f32 / ppp,
+            y as f32 / ppp,
+        )));
+        ok
     }
 }
 
 #[cfg(not(windows))]
-fn force_center_on_primary_monitor(_title: &str) {}
+fn force_center_on_primary_monitor(_title: &str, _ctx: &egui::Context) -> bool {
+    true
+}
 
 #[cfg(windows)]
 fn acquire_main_single_instance() -> bool {
