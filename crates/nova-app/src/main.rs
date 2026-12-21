@@ -370,6 +370,7 @@ impl NovaApp {
                         }
                     }
                 }
+                WorkerEvent::SingleDownload { .. } => {}
                 WorkerEvent::UpdateReadyToRestart => {
                     self.update_downloading = false;
                     self.update_ready_restart = true;
@@ -3961,7 +3962,7 @@ impl eframe::App for DetailPopupApp {
                             .show(ui, |ui| {
                                 ui.horizontal(|ui| {
                                     let done_msg = match auto_close_remaining {
-                                        Some(s) if pointer_hovering => tr(lang, "İndirme tamamlandı • Kapatma duraklatıldı (fare üzerinde)", "Completed • Auto-close paused (hovering)").to_string(),
+                                        Some(_) if pointer_hovering => tr(lang, "İndirme tamamlandı • Kapatma duraklatıldı (fare üzerinde)", "Completed • Auto-close paused (hovering)").to_string(),
                                         Some(s) => match lang {
                                             AppLang::Tr => format!("İndirme tamamlandı • {s} sn içinde kapanacak"),
                                             AppLang::En => format!("Download complete • Closing in {s}s"),
