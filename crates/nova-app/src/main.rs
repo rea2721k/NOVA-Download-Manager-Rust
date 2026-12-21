@@ -3822,7 +3822,6 @@ impl eframe::App for DetailPopupApp {
 
         ctx.set_zoom_factor(self.settings.ui_scale.clamp(0.85, 1.35));
         let lang = self.settings.language;
-        let pointer_hovering = ctx.input(|i| i.pointer.hover_pos().is_some());
         let mut auto_close_remaining: Option<u64> = None;
 
         if let Some(ref item) = self.item {
@@ -3831,23 +3830,20 @@ impl eframe::App for DetailPopupApp {
                 return;
             }
             if self.auto_close && item.status == DownloadStatus::Completed {
-                if pointer_hovering {
-                    self.completed_at = Some(Instant::now());
-                    auto_close_remaining = Some(5);
-                } else if let Some(done_t) = self.completed_at {
-                    let elapsed_done = done_t.elapsed().as_secs_f32();
-                    if elapsed_done >= 5.0 {
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                        return;
-                    }
-                    auto_close_remaining = Some((5.0 - elapsed_done).ceil() as u64);
+                let done_t = *self.completed_at.get_or_insert_with(Instant::now);
+                let elapsed_done = done_t.elapsed().as_secs_f32();
+                if elapsed_done >= 3.0 {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    return;
                 }
+                auto_close_remaining = Some((3.0 - elapsed_done).ceil() as u64);
+                ctx.request_repaint_after(Duration::from_millis(200));
             }
             let pct = (item.progress() * 100.0).round() as u32;
             let title = if item.status == DownloadStatus::Downloading && item.speed_bps > 1.0 {
                 format!("{pct}% • {} - {}", format_speed(item.speed_bps), item.file_name)
             } else if item.status == DownloadStatus::Completed {
-                format!("✓ {} - {}", tr(lang, "Tamamlandı", "Done"), item.file_name)
+                format!("{} - {}", tr(lang, "Tamamlandı", "Done"), item.file_name)
             } else {
                 format!("{pct}% - {}", item.file_name)
             };
@@ -3962,14 +3958,13 @@ impl eframe::App for DetailPopupApp {
                             .show(ui, |ui| {
                                 ui.horizontal(|ui| {
                                     let done_msg = match auto_close_remaining {
-                                        Some(_) if pointer_hovering => tr(lang, "İndirme tamamlandı • Kapatma duraklatıldı (fare üzerinde)", "Completed • Auto-close paused (hovering)").to_string(),
                                         Some(s) => match lang {
                                             AppLang::Tr => format!("İndirme tamamlandı • {s} sn içinde kapanacak"),
                                             AppLang::En => format!("Download complete • Closing in {s}s"),
                                         },
                                         None => tr(lang, "İndirme tamamlandı — dosya kullanıma hazır", "Download complete — ready to open").to_string(),
                                     };
-                                    ui.label(RichText::new(format!("✓ {done_msg}")).size(11.5).strong().color(theme::SUCCESS));
+                                    ui.label(RichText::new(done_msg).size(11.5).strong().color(theme::SUCCESS));
                                 });
                             });
                         ui.add_space(8.0);
@@ -3997,14 +3992,32 @@ impl eframe::App for DetailPopupApp {
                                 } else {
                                     0.0
                                 };
-                                let speed_line = format!(
-                                    "{}  ({}: {} • {}: {})",
-                                    format_speed(item.speed_bps),
-                                    tr(lang, "Tepe", "Peak"),
-                                    format_speed(self.peak_speed_bps),
-                                    tr(lang, "Ort", "Avg"),
-                                    format_speed(avg_speed)
-                                );
+                                let speed_line = if item.status == DownloadStatus::Completed {
+                                    if self.peak_speed_bps > 1.0 {
+                                        format!(
+                                            "{}: {} • {}: {}",
+                                            tr(lang, "Ort", "Avg"),
+                                            format_speed(avg_speed),
+                                            tr(lang, "Tepe", "Peak"),
+                                            format_speed(self.peak_speed_bps)
+                                        )
+                                    } else {
+                                        format!("{}: {}", tr(lang, "Ort", "Avg"), format_speed(avg_speed))
+                                    }
+                                } else {
+                                    let cur = if item.speed_bps > 1.0 { format_speed(item.speed_bps) } else { "0 B/s".to_string() };
+                                    if self.peak_speed_bps > 1.0 {
+                                        format!(
+                                            "{cur}  ({}: {} • {}: {})",
+                                            tr(lang, "Tepe", "Peak"),
+                                            format_speed(self.peak_speed_bps),
+                                            tr(lang, "Ort", "Avg"),
+                                            format_speed(avg_speed)
+                                        )
+                                    } else {
+                                        cur
+                                    }
+                                };
 
                                 egui::Grid::new("standalone_detail_info_grid")
                                     .num_columns(2)
@@ -4045,13 +4058,13 @@ impl eframe::App for DetailPopupApp {
                                                 .corner_radius(CornerRadius::same(6))
                                                 .inner_margin(Margin::symmetric(8, 5))
                                                 .show(ui, |ui| {
-                                                    ui.add(egui::Label::new(RichText::new(format!("⚠ {err}")).size(11.5).color(theme::DANGER)).wrap());
+                                                    ui.add(egui::Label::new(RichText::new(format!("Hata: {err}")).size(11.5).color(theme::DANGER)).wrap());
                                                 });
                                         }
                                     }
                                 }
                                 ui.add_space(6.0);
-                                if speed_samples.len() >= 2 {
+                                if speed_samples.len() >= 2 && (item.status != DownloadStatus::Completed || self.peak_speed_bps > 1.0) {
                                     widgets::draw_sparkline(ui, &speed_samples, 38.0);
                                 }
                             } else {
@@ -4086,9 +4099,9 @@ impl eframe::App for DetailPopupApp {
                                 if let Some(t) = self.copied_at {
                                     if t.elapsed().as_secs_f32() < 2.5 {
                                         let copied_msg = if self.copied_kind == "path" {
-                                            tr(lang, "✓ Dosya yolu panoya kopyalandı", "✓ File path copied to clipboard")
+                                            tr(lang, "Dosya yolu panoya kopyalandı", "File path copied to clipboard")
                                         } else {
-                                            tr(lang, "✓ Bağlantı adresi panoya kopyalandı", "✓ URL copied to clipboard")
+                                            tr(lang, "Bağlantı adresi panoya kopyalandı", "URL copied to clipboard")
                                         };
                                         ui.add_space(4.0);
                                         ui.label(RichText::new(copied_msg).size(11.0).color(theme::SUCCESS));
@@ -4125,7 +4138,7 @@ impl eframe::App for DetailPopupApp {
                         }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             let close_lbl = match auto_close_remaining {
-                                Some(s) if !pointer_hovering => format!("{} ({s}s)", tr(lang, "Kapat", "Close")),
+                                Some(s) => format!("{} ({s}s)", tr(lang, "Kapat", "Close")),
                                 _ => tr(lang, "Kapat", "Close").to_string(),
                             };
                             if ui.button(close_lbl).clicked() {
@@ -4294,6 +4307,49 @@ impl eframe::App for DetailPopupApp {
     }
 }
 
+#[cfg(windows)]
+fn primary_monitor_centered_pos(win_w: f32, win_h: f32, cascade_idx: u32) -> Option<egui::Pos2> {
+    #[repr(C)]
+    #[derive(Default)]
+    struct Rect {
+        left: i32,
+        top: i32,
+        right: i32,
+        bottom: i32,
+    }
+    #[link(name = "user32")]
+    extern "system" {
+        fn SystemParametersInfoW(
+            ui_action: u32,
+            ui_param: u32,
+            pv_param: *mut Rect,
+            f_win_ini: u32,
+        ) -> i32;
+    }
+    const SPI_GETWORKAREA: u32 = 0x0030;
+    let mut area = Rect::default();
+    let ok = unsafe { SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut area, 0) };
+    if ok == 0 {
+        return None;
+    }
+    let area_w = (area.right - area.left) as f32;
+    let area_h = (area.bottom - area.top) as f32;
+    let offset = (cascade_idx % 5) as f32 * 28.0;
+    let x = area.left as f32 + ((area_w - win_w) * 0.5).max(16.0) + offset;
+    let y = area.top as f32 + ((area_h - win_h) * 0.5).max(16.0) + offset;
+    let max_x = (area.right as f32 - win_w).max(area.left as f32);
+    let max_y = (area.bottom as f32 - win_h).max(area.top as f32);
+    Some(egui::Pos2::new(
+        x.clamp(area.left as f32, max_x),
+        y.clamp(area.top as f32, max_y),
+    ))
+}
+
+#[cfg(not(windows))]
+fn primary_monitor_centered_pos(_win_w: f32, _win_h: f32, _cascade_idx: u32) -> Option<egui::Pos2> {
+    None
+}
+
 fn main() -> eframe::Result<()> {
     let args: Vec<String> = std::env::args().collect();
     if let Some(pos) = args.iter().position(|a| a == "--detail") {
@@ -4325,7 +4381,10 @@ fn main() -> eframe::Result<()> {
                     }
                 }
             }
-            let viewport = egui::ViewportBuilder::default()
+            let cascade_idx: u32 = target_id
+                .bytes()
+                .fold(0u32, |acc, b| acc.wrapping_mul(31).wrapping_add(b as u32));
+            let mut viewport = egui::ViewportBuilder::default()
                 .with_title("NOVA İndirme")
                 .with_inner_size([560.0, 560.0])
                 .with_min_inner_size([460.0, 320.0])
@@ -4335,6 +4394,9 @@ fn main() -> eframe::Result<()> {
                 .with_resizable(true)
                 .with_active(true)
                 .with_icon(build_window_icon());
+            if let Some(pos) = primary_monitor_centered_pos(560.0, 560.0, cascade_idx) {
+                viewport = viewport.with_position(pos);
+            }
             let options = eframe::NativeOptions {
                 viewport,
                 persist_window: false,
@@ -4348,14 +4410,18 @@ fn main() -> eframe::Result<()> {
         }
     }
 
-    let viewport = egui::ViewportBuilder::default()
+    let mut viewport = egui::ViewportBuilder::default()
         .with_title("NOVA Download Manager")
         .with_inner_size([1280.0, 780.0])
         .with_min_inner_size([980.0, 620.0])
         .with_icon(build_window_icon());
+    if let Some(pos) = primary_monitor_centered_pos(1280.0, 780.0, 0) {
+        viewport = viewport.with_position(pos);
+    }
 
     let options = eframe::NativeOptions {
         viewport,
+        persist_window: false,
         ..Default::default()
     };
 
