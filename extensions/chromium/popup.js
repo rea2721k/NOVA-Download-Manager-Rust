@@ -16,10 +16,14 @@ const totalCountEl = document.getElementById('totalCount');
 const totalMiniEl = document.getElementById('totalMini');
 const progressCountEl = document.getElementById('progressCount');
 const statusTextEl = document.getElementById('statusText');
+const versionPill = document.getElementById('versionPill');
 const versionSub = document.getElementById('versionSub');
 const versionWarn = document.getElementById('versionWarn');
+const versionWarnText = document.getElementById('versionWarnText');
 const connBadge = document.getElementById('connBadge');
 const connText = document.getElementById('connText');
+const activeCountVal = document.getElementById('activeCountVal');
+const currentHostVal = document.getElementById('currentHostVal');
 const openNovaBtn = document.getElementById('openNovaBtn');
 const autoInterceptToggle = document.getElementById('autoInterceptToggle');
 const minSizeInput = document.getElementById('minSizeInput');
@@ -36,12 +40,14 @@ const tabOutputPanel = document.getElementById('tabOutputPanel');
 const urlBox = document.getElementById('urlBox');
 const logEl = document.getElementById('log');
 
-const extVersion = (chrome.runtime.getManifest && chrome.runtime.getManifest().version) || '2.29.0';
+const extVersion = (chrome.runtime.getManifest && chrome.runtime.getManifest().version) || '2.30.0';
 let scannedLinks = [];
 let selectedIndices = new Set();
 let collectedUrls = [];
 let isCurrentlyRunning = false;
 let currentHost = '';
+
+versionPill.textContent = `v${extVersion}`;
 
 function setDrawer(drawer, btn, open) {
   drawer.classList.toggle('open', open);
@@ -71,17 +77,20 @@ function parseExcludedHosts() {
 
 function updateSiteToggleUI() {
   if (!currentHost) {
+    currentHostVal.textContent = 'Tarayıcı';
     toggleSiteBtn.disabled = true;
-    toggleSiteBtn.textContent = 'Site';
+    toggleSiteBtn.textContent = '—';
     toggleSiteBtn.classList.remove('excluded');
     return;
   }
+  currentHostVal.textContent = currentHost.replace(/^www\./, '');
+  currentHostVal.title = currentHost;
   const hosts = parseExcludedHosts();
   const isExcluded = hosts.some(h => currentHost === h || currentHost.endsWith('.' + h));
   toggleSiteBtn.disabled = false;
-  toggleSiteBtn.textContent = isExcluded ? 'İzin Ver' : 'Hariç Tut';
+  toggleSiteBtn.textContent = isExcluded ? 'Hariç' : 'İzinli';
   toggleSiteBtn.classList.toggle('excluded', isExcluded);
-  toggleSiteBtn.title = isExcluded ? `${currentHost} izin ver` : `${currentHost} hariç tut`;
+  toggleSiteBtn.title = isExcluded ? `${currentHost} sitesinde yakalamayı aç` : `${currentHost} sitesini hariç tut`;
 }
 
 function getShortName(url, idx) {
@@ -95,10 +104,12 @@ function getShortName(url, idx) {
 
 function updateConnectionUI(res) {
   const connected = !!(res && (res.agentConnected ?? res.desktopConnected));
-  connBadge.className = 'dot-pill ' + (connected ? 'ok' : 'err');
+  connBadge.className = 'status-pill ' + (connected ? 'ok' : 'err');
   connText.textContent = connected ? 'Bağlı' : 'Kapalı';
 
   const activeCount = res ? (res.activeCount ?? res.active_count) : null;
+  activeCountVal.textContent = connected && typeof activeCount === 'number' ? String(activeCount) : '0';
+
   let agentVer = null;
   if (res && typeof res.message === 'string') {
     const m = res.message.match(/v(\d+\.\d+\.\d+)/i);
@@ -106,16 +117,15 @@ function updateConnectionUI(res) {
   }
 
   if (connected) {
-    const activeTxt = typeof activeCount === 'number' && activeCount > 0 ? ` • ${activeCount} aktif` : '';
-    versionSub.textContent = `v${extVersion}${activeTxt}`;
+    versionSub.textContent = agentVer ? `Agent v${agentVer} hazır` : 'Masaüstü bağlantısı aktif';
     if (agentVer && agentVer !== extVersion) {
-      versionWarn.textContent = `Sürüm farkı: Eklenti v${extVersion} / Agent v${agentVer}`;
+      versionWarnText.textContent = `Eklenti v${extVersion} • Agent v${agentVer} — güncelleme önerilir`;
       versionWarn.classList.add('show');
     } else {
       versionWarn.classList.remove('show');
     }
   } else {
-    versionSub.textContent = `v${extVersion}`;
+    versionSub.textContent = 'Masaüstü uygulaması kapalı';
     versionWarn.classList.remove('show');
   }
 }
@@ -141,7 +151,7 @@ function updateSelectionUI() {
 
 function renderLinkList() {
   if (!scannedLinks.length) {
-    linkListEl.innerHTML = '<div style="color:#64748b;padding:8px 6px;">Henüz link taranmadı.</div>';
+    linkListEl.innerHTML = '<div style="color:#64748b;padding:10px 6px;text-align:center;">Henüz link taranmadı.</div>';
     updateSelectionUI();
     return;
   }
@@ -158,6 +168,7 @@ function renderLinkList() {
     cb.checked = selectedIndices.has(idx);
     cb.disabled = isCurrentlyRunning;
     cb.style.margin = '0';
+    cb.style.accentColor = '#38bdf8';
     cb.addEventListener('change', (e) => {
       if (e.target.checked) selectedIndices.add(idx);
       else selectedIndices.delete(idx);
@@ -184,10 +195,16 @@ function renderState(state) {
   const done = collectedUrls.length;
 
   progressCountEl.textContent = `${done} / ${targetTotal}`;
-  statusTextEl.textContent = state.running ? 'Çözümleniyor...' : (state.status || 'Hazır');
+  if (state.running) {
+    statusTextEl.textContent = 'Linkler çözümleniyor...';
+  } else {
+    statusTextEl.textContent = autoInterceptToggle.checked
+      ? 'İndirmeler NOVA\'ya aktarılır'
+      : 'Yakalama duraklatıldı';
+  }
   if (typeof (state.agentConnected ?? state.desktopConnected) === 'boolean' && !state.running) {
     const connected = !!(state.agentConnected ?? state.desktopConnected);
-    connBadge.className = 'dot-pill ' + (connected ? 'ok' : 'err');
+    connBadge.className = 'status-pill ' + (connected ? 'ok' : 'err');
     connText.textContent = connected ? 'Bağlı' : 'Kapalı';
   }
 
@@ -215,7 +232,6 @@ function renderState(state) {
   renderLinkList();
 }
 
-versionSub.textContent = `v${extVersion}`;
 pingNova();
 
 chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
@@ -256,6 +272,9 @@ chrome.storage.onChanged.addListener((changes) => {
 
 autoInterceptToggle.addEventListener('change', () => {
   chrome.storage.local.set({ novaAutoIntercept: autoInterceptToggle.checked });
+  statusTextEl.textContent = autoInterceptToggle.checked
+    ? 'İndirmeler NOVA\'ya aktarılır'
+    : 'Yakalama duraklatıldı';
 });
 minSizeInput.addEventListener('change', () => {
   const v = Math.max(0, Number(minSizeInput.value) || 0);

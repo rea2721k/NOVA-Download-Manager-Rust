@@ -4,191 +4,374 @@
   <meta charset="UTF-8" />
   <style>
     :root {
-      --bg: #111116;
-      --surface: #191921;
-      --elevated: #23232e;
-      --border: #2a2a38;
+      --bg: #080c14;
+      --surface: rgba(19, 26, 42, 0.78);
+      --surface-solid: #121826;
+      --elevated: rgba(30, 41, 64, 0.85);
+      --border: rgba(148, 163, 184, 0.14);
+      --border-hi: rgba(56, 189, 248, 0.35);
       --cyan: #38bdf8;
-      --accent: #6366f1;
-      --green: #22c55e;
+      --indigo: #6366f1;
+      --green: #10b981;
       --amber: #f59e0b;
-      --red: #ef4444;
-      --text: #ededf5;
-      --muted: #8b8ba1;
+      --red: #f43f5e;
+      --text: #f1f5f9;
+      --muted: #94a3b8;
+      --subtle: #64748b;
     }
     * { box-sizing: border-box; }
     ::-webkit-scrollbar { width: 4px; height: 4px; }
     ::-webkit-scrollbar-track { background: transparent; }
-    ::-webkit-scrollbar-thumb { background: #323244; border-radius: 4px; }
+    ::-webkit-scrollbar-thumb { background: rgba(148, 163, 184, 0.25); border-radius: 99px; }
     ::-webkit-scrollbar-thumb:hover { background: var(--cyan); }
+
     body {
-      font-family: 'Segoe UI', system-ui, -apple-system, sans-serif;
-      width: 340px;
+      font-family: 'Segoe UI Variable', 'Segoe UI', system-ui, -apple-system, sans-serif;
+      width: 360px;
       margin: 0;
-      padding: 10px;
-      background: var(--bg);
+      padding: 13px;
       color: var(--text);
       font-size: 12px;
+      background:
+        radial-gradient(240px 150px at 8% -10%, rgba(56, 189, 248, 0.20), transparent 70%),
+        radial-gradient(220px 140px at 95% 0%, rgba(99, 102, 241, 0.20), transparent 70%),
+        linear-gradient(180deg, #0b1120 0%, #080c14 100%);
+      overflow-x: hidden;
     }
+
+    /* Header */
     .header {
       display: flex;
       justify-content: space-between;
       align-items: center;
-      margin-bottom: 9px;
+      margin-bottom: 11px;
     }
-    .brand { display: flex; align-items: center; gap: 7px; }
-    .title-wrap { line-height: 1.15; }
-    h1 { font-size: 13px; font-weight: 700; margin: 0; letter-spacing: 0.2px; }
-    .sub { font-size: 9.5px; color: var(--muted); font-weight: 500; }
-    .header-actions { display: flex; align-items: center; gap: 5px; }
-    .dot-pill {
+    .brand { display: flex; align-items: center; gap: 9px; }
+    .logo-wrap {
+      width: 34px;
+      height: 34px;
+      border-radius: 10px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      background: linear-gradient(145deg, rgba(14, 165, 233, 0.22), rgba(99, 102, 241, 0.22));
+      border: 1px solid rgba(56, 189, 248, 0.42);
+      box-shadow: 0 4px 14px rgba(14, 165, 233, 0.22), inset 0 1px 0 rgba(255, 255, 255, 0.14);
+    }
+    .title-row { display: flex; align-items: center; gap: 6px; }
+    h1 {
+      font-size: 14.5px;
+      font-weight: 700;
+      margin: 0;
+      letter-spacing: 0.4px;
+      background: linear-gradient(90deg, #f8fafc 0%, #bae6fd 100%);
+      -webkit-background-clip: text;
+      -webkit-text-fill-color: transparent;
+    }
+    .ver-pill {
+      font-size: 9px;
+      font-weight: 600;
+      color: var(--cyan);
+      background: rgba(56, 189, 248, 0.12);
+      border: 1px solid rgba(56, 189, 248, 0.25);
+      padding: 1px 5px;
+      border-radius: 99px;
+      letter-spacing: 0.2px;
+    }
+    .sub { font-size: 10px; color: var(--muted); margin-top: 1px; }
+
+    .header-actions { display: flex; align-items: center; gap: 6px; }
+    .status-pill {
       display: inline-flex;
       align-items: center;
-      gap: 4px;
-      font-size: 10px;
+      gap: 5px;
+      padding: 4px 9px;
+      border-radius: 99px;
+      font-size: 10.5px;
       font-weight: 600;
-      padding: 3px 7px;
-      border-radius: 999px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      color: var(--muted);
+      cursor: pointer;
+      transition: all 0.15s ease;
+    }
+    .status-pill:hover { border-color: rgba(148, 163, 184, 0.35); }
+    .status-dot {
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      background: var(--subtle);
+    }
+    .status-pill.ok {
+      color: #6ee7b7;
+      border-color: rgba(16, 185, 129, 0.32);
+      background: rgba(16, 185, 129, 0.10);
+    }
+    .status-pill.ok .status-dot {
+      background: var(--green);
+      box-shadow: 0 0 8px rgba(16, 185, 129, 0.85);
+    }
+    .status-pill.err {
+      color: #fda4af;
+      border-color: rgba(244, 63, 94, 0.32);
+      background: rgba(244, 63, 94, 0.10);
+    }
+    .status-pill.err .status-dot {
+      background: var(--red);
+      box-shadow: 0 0 8px rgba(244, 63, 94, 0.85);
+    }
+
+    .icon-btn {
+      width: 28px;
+      height: 28px;
+      padding: 0;
+      border-radius: 8px;
       border: 1px solid var(--border);
       background: var(--surface);
       color: var(--muted);
       cursor: pointer;
-      white-space: nowrap;
-    }
-    .dot { width: 6px; height: 6px; border-radius: 50%; background: var(--muted); }
-    .dot-pill.ok { color: #86efac; border-color: rgba(34, 197, 94, 0.35); background: rgba(34, 197, 94, 0.1); }
-    .dot-pill.ok .dot { background: var(--green); }
-    .dot-pill.err { color: #fca5a5; border-color: rgba(239, 68, 68, 0.35); background: rgba(239, 68, 68, 0.1); }
-    .dot-pill.err .dot { background: var(--red); }
-
-    .icon-btn {
-      width: 24px;
-      height: 24px;
-      padding: 0;
-      border-radius: 6px;
-      border: 1px solid var(--border);
-      background: var(--surface);
-      color: var(--text);
-      font-size: 11px;
-      cursor: pointer;
       display: inline-flex;
       align-items: center;
       justify-content: center;
+      transition: all 0.15s ease;
       flex: 0 0 auto;
     }
-    .icon-btn:hover { background: var(--elevated); border-color: #3d3d52; }
-
-    .warn-banner {
-      display: none;
-      margin-bottom: 8px;
-      padding: 5px 8px;
-      border-radius: 7px;
-      font-size: 10px;
-      color: #fde68a;
-      background: rgba(245, 158, 11, 0.12);
-      border: 1px solid rgba(245, 158, 11, 0.35);
+    .icon-btn:hover {
+      color: var(--text);
+      background: var(--elevated);
+      border-color: rgba(148, 163, 184, 0.32);
     }
-    .warn-banner.show { display: block; }
 
+    /* Subtle version drift strip */
+    .warn-strip {
+      display: none;
+      align-items: center;
+      gap: 6px;
+      margin-bottom: 9px;
+      padding: 5px 9px;
+      border-radius: 8px;
+      font-size: 10px;
+      font-weight: 500;
+      color: #fde68a;
+      background: rgba(245, 158, 11, 0.09);
+      border: 1px solid rgba(245, 158, 11, 0.25);
+    }
+    .warn-strip.show { display: flex; }
+
+    /* Bento Mini Stats Row */
+    .bento {
+      display: grid;
+      grid-template-columns: 1fr 1.25fr;
+      gap: 8px;
+      margin-bottom: 9px;
+    }
+    .tile {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 11px;
+      padding: 8px 10px;
+      box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.04);
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+      min-width: 0;
+    }
+    .tile-label {
+      font-size: 9.5px;
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 0.45px;
+      color: var(--subtle);
+    }
+    .tile-value-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      min-width: 0;
+    }
+    .tile-val {
+      font-size: 13px;
+      font-weight: 700;
+      color: var(--text);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .site-chip {
+      font-size: 9.5px;
+      font-weight: 600;
+      padding: 2px 6px;
+      border-radius: 99px;
+      border: 1px solid rgba(16, 185, 129, 0.30);
+      background: rgba(16, 185, 129, 0.12);
+      color: #6ee7b7;
+      cursor: pointer;
+      white-space: nowrap;
+      flex: 0 0 auto;
+      transition: all 0.15s ease;
+    }
+    .site-chip.excluded {
+      border-color: rgba(245, 158, 11, 0.35);
+      background: rgba(245, 158, 11, 0.12);
+      color: #fcd34d;
+    }
+    .site-chip:disabled {
+      opacity: 0.45;
+      cursor: default;
+      border-color: var(--border);
+      background: transparent;
+      color: var(--subtle);
+    }
+
+    /* Switch Card */
     .switch-card {
       display: flex;
       justify-content: space-between;
       align-items: center;
-      padding: 8px 10px;
+      padding: 10px 11px;
       background: var(--surface);
       border: 1px solid var(--border);
-      border-radius: 9px;
-      margin-bottom: 8px;
+      border-radius: 12px;
+      margin-bottom: 10px;
       cursor: pointer;
       user-select: none;
+      box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.05);
+      transition: border-color 0.15s ease;
     }
-    .switch-label { display: flex; flex-direction: column; gap: 1px; }
-    .switch-label strong { font-size: 11.5px; font-weight: 600; }
-    .switch-label span { font-size: 10px; color: var(--muted); }
-    .toggle {
-      position: relative;
-      width: 34px;
-      height: 19px;
-      flex: 0 0 auto;
+    .switch-card:hover { border-color: rgba(56, 189, 248, 0.32); }
+    .switch-left { display: flex; align-items: center; gap: 9px; }
+    .switch-icon {
+      width: 28px;
+      height: 28px;
+      border-radius: 8px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      color: var(--cyan);
+      background: rgba(56, 189, 248, 0.11);
+      border: 1px solid rgba(56, 189, 248, 0.22);
     }
+    .switch-text strong { display: block; font-size: 12px; font-weight: 600; color: var(--text); }
+    .switch-text span { display: block; font-size: 10px; color: var(--muted); margin-top: 1px; }
+
+    .toggle { position: relative; width: 38px; height: 21px; flex: 0 0 auto; }
     .toggle input { opacity: 0; width: 0; height: 0; }
     .slider {
       position: absolute;
       inset: 0;
-      background: #2f2f3f;
-      border-radius: 999px;
-      transition: background 0.18s ease;
+      border-radius: 99px;
+      background: rgba(71, 85, 105, 0.5);
+      border: 1px solid rgba(148, 163, 184, 0.18);
+      transition: all 0.2s ease;
     }
     .slider::before {
       content: '';
       position: absolute;
-      width: 13px;
-      height: 13px;
-      left: 3px;
-      top: 3px;
+      width: 15px;
+      height: 15px;
+      left: 2px;
+      top: 2px;
       border-radius: 50%;
-      background: #fff;
-      transition: transform 0.18s ease;
+      background: #f8fafc;
+      box-shadow: 0 1px 4px rgba(0, 0, 0, 0.4);
+      transition: transform 0.2s cubic-bezier(0.34, 1.56, 0.64, 1);
     }
-    .toggle input:checked + .slider { background: var(--cyan); }
-    .toggle input:checked + .slider::before { transform: translateX(15px); }
+    .toggle input:checked + .slider {
+      background: linear-gradient(90deg, #0ea5e9 0%, #6366f1 100%);
+      border-color: rgba(56, 189, 248, 0.45);
+      box-shadow: 0 0 12px rgba(56, 189, 248, 0.35);
+    }
+    .toggle input:checked + .slider::before { transform: translateX(17px); }
 
-    .quick-row {
-      display: flex;
-      gap: 6px;
-      margin-bottom: 0;
-    }
+    /* Primary Actions */
+    .quick-row { display: flex; gap: 7px; }
     button {
-      border: 1px solid var(--border);
-      border-radius: 7px;
-      padding: 7px 10px;
-      font-size: 11px;
-      font-weight: 600;
-      cursor: pointer;
-      background: var(--surface);
-      color: var(--text);
-      white-space: nowrap;
-      transition: filter 0.12s ease, background 0.12s ease;
-    }
-    button:hover:not(:disabled) { filter: brightness(1.1); }
-    button:disabled { opacity: 0.45; cursor: not-allowed; }
-    .btn-primary { background: var(--accent); border-color: rgba(56, 189, 248, 0.55); color: #fff; flex: 1; }
-    .btn-ghost { flex: 0 0 auto; color: var(--muted); }
-    .btn-ghost.active { color: var(--cyan); border-color: rgba(56, 189, 248, 0.45); background: rgba(56, 189, 248, 0.08); }
-    .btn-send { background: var(--accent); border-color: rgba(56, 189, 248, 0.55); color: #fff; flex: 1.3; }
-    .btn-resolve { background: #0284c7; border-color: #0284c7; color: #fff; flex: 0.8; }
-    .btn-stop { background: #b91c1c; border-color: var(--red); color: #fff; flex: 0.7; }
-    .btn-copy { background: #059669; border-color: #059669; color: #fff; flex: 1; }
-    .btn-mini { padding: 3px 7px; font-size: 10px; flex: 0 0 auto; }
-    .btn-site.excluded { color: #fcd34d; border-color: rgba(245, 158, 11, 0.45); background: rgba(245, 158, 11, 0.1); }
-
-    .drawer {
-      display: none;
-      margin-top: 8px;
-      padding: 8px 9px;
-      background: var(--surface);
+      font-family: inherit;
       border: 1px solid var(--border);
       border-radius: 9px;
+      padding: 8px 10px;
+      font-size: 11.5px;
+      font-weight: 600;
+      cursor: pointer;
+      color: var(--text);
+      background: var(--surface);
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      white-space: nowrap;
+      transition: all 0.15s ease;
+    }
+    button:hover:not(:disabled) { filter: brightness(1.08); }
+    button:active:not(:disabled) { transform: translateY(1px); }
+    button:disabled { opacity: 0.42; cursor: not-allowed; }
+
+    .btn-primary {
+      flex: 1;
+      border: 1px solid rgba(125, 211, 252, 0.40);
+      background: linear-gradient(135deg, #0ea5e9 0%, #6366f1 100%);
+      color: #fff;
+      box-shadow: 0 6px 18px rgba(14, 165, 233, 0.25), inset 0 1px 0 rgba(255, 255, 255, 0.24);
+    }
+    .btn-secondary {
+      flex: 0 0 auto;
+      color: #cbd5e1;
+      background: var(--surface);
+    }
+    .btn-secondary.active {
+      color: var(--cyan);
+      border-color: var(--border-hi);
+      background: rgba(56, 189, 248, 0.10);
+    }
+    .btn-gear {
+      width: 35px;
+      padding: 0;
+      flex: 0 0 auto;
+      color: var(--muted);
+    }
+    .btn-gear.active {
+      color: var(--cyan);
+      border-color: var(--border-hi);
+      background: rgba(56, 189, 248, 0.10);
+    }
+
+    /* Drawers */
+    .drawer {
+      display: none;
+      margin-top: 9px;
+      padding: 9px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.04);
+      animation: fadeIn 0.16s ease;
     }
     .drawer.open { display: block; }
+    @keyframes fadeIn {
+      from { opacity: 0; transform: translateY(-3px); }
+      to { opacity: 1; transform: translateY(0); }
+    }
+
     .field-row {
       display: flex;
       justify-content: space-between;
       align-items: center;
-      gap: 6px;
+      gap: 7px;
       font-size: 10.8px;
       color: var(--muted);
       margin-bottom: 6px;
     }
     .field-row:last-child { margin-bottom: 0; }
     input[type="text"], input[type="number"] {
-      padding: 5px 7px;
-      border-radius: 6px;
+      padding: 6px 8px;
+      border-radius: 7px;
       border: 1px solid var(--border);
-      background: var(--bg);
+      background: rgba(8, 12, 20, 0.78);
       color: var(--text);
       font-size: 11px;
       outline: none;
+      transition: border-color 0.15s ease;
     }
     input[type="text"]:focus, input[type="number"]:focus { border-color: var(--cyan); }
 
@@ -196,16 +379,16 @@
       display: flex;
       gap: 4px;
       margin-bottom: 7px;
-      background: var(--bg);
-      padding: 2px;
-      border-radius: 6px;
+      background: rgba(8, 12, 20, 0.65);
+      padding: 3px;
+      border-radius: 8px;
       border: 1px solid var(--border);
     }
     .tab-btn {
       flex: 1;
-      padding: 4px 6px;
+      padding: 5px 6px;
       border: none;
-      border-radius: 5px;
+      border-radius: 6px;
       background: transparent;
       color: var(--muted);
       font-size: 10.5px;
@@ -224,11 +407,13 @@
       color: var(--muted);
     }
     .range-bar input[type="number"] { width: 42px; text-align: center; padding: 3px 4px; font-size: 10.5px; }
+    .btn-mini { padding: 4px 7px; font-size: 10px; border-radius: 6px; flex: 0 0 auto; }
+
     .link-list {
-      background: var(--bg);
+      background: rgba(8, 12, 20, 0.75);
       border: 1px solid var(--border);
-      border-radius: 6px;
-      max-height: 155px;
+      border-radius: 8px;
+      max-height: 150px;
       min-height: 54px;
       overflow-y: auto;
       padding: 3px 4px;
@@ -239,21 +424,27 @@
       display: flex;
       align-items: center;
       gap: 6px;
-      padding: 3px 4px;
-      border-radius: 4px;
+      padding: 4px 5px;
+      border-radius: 5px;
       cursor: pointer;
     }
     .link-item:hover { background: var(--elevated); }
     .link-item span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
     .actions { display: flex; gap: 5px; }
+    .btn-send { flex: 1.35; background: linear-gradient(135deg, #0ea5e9, #6366f1); border-color: rgba(125, 211, 252, 0.35); color: #fff; }
+    .btn-resolve { flex: 0.8; background: rgba(2, 132, 199, 0.25); border-color: rgba(56, 189, 248, 0.35); color: #bae6fd; }
+    .btn-stop { flex: 0.7; background: rgba(244, 63, 94, 0.18); border-color: rgba(244, 63, 94, 0.35); color: #fda4af; }
+    .btn-copy { flex: 1; background: rgba(16, 185, 129, 0.20); border-color: rgba(16, 185, 129, 0.38); color: #6ee7b7; }
+
     textarea {
       width: 100%;
-      height: 100px;
-      background: var(--bg);
+      height: 98px;
+      background: rgba(8, 12, 20, 0.78);
       color: var(--cyan);
       border: 1px solid var(--border);
-      border-radius: 6px;
-      padding: 6px;
+      border-radius: 8px;
+      padding: 7px;
       font-family: ui-monospace, Consolas, monospace;
       font-size: 10px;
       resize: vertical;
@@ -261,46 +452,97 @@
       outline: none;
     }
     #log {
-      background: var(--bg);
+      background: rgba(8, 12, 20, 0.78);
       border: 1px solid var(--border);
-      border-radius: 6px;
-      padding: 5px 6px;
-      height: 66px;
+      border-radius: 8px;
+      padding: 6px 7px;
+      height: 64px;
       overflow-y: auto;
       font-family: ui-monospace, Consolas, monospace;
       font-size: 9.8px;
-      line-height: 1.38;
+      line-height: 1.4;
       color: var(--muted);
       margin-top: 6px;
     }
     .ok { color: #34d399; }
-    .err { color: #f87171; }
+    .err { color: #fb7185; }
+
+    .footer {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      margin-top: 9px;
+      padding-top: 7px;
+      border-top: 1px solid rgba(148, 163, 184, 0.10);
+      font-size: 9.5px;
+      color: var(--subtle);
+    }
   </style>
 </head>
 <body>
   <div class="header">
     <div class="brand">
-      <svg width="22" height="22" viewBox="0 0 32 32" fill="none">
-        <rect x="1.5" y="1.5" width="29" height="29" rx="8" fill="#0d1527" stroke="#38bdf8" stroke-width="1.8"/>
-        <path d="M16 8.5V19.5M11 15L16 20.5L21 15M10.5 23.5H21.5" stroke="#ffffff" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
-      </svg>
-      <div class="title-wrap">
-        <h1>NOVA</h1>
-        <div id="versionSub" class="sub">Kontrol...</div>
+      <div class="logo-wrap">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none">
+          <path d="M12 3.5V15.5M7.5 11.5L12 16L16.5 11.5M6 20H18" stroke="#f8fafc" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
+        </svg>
+      </div>
+      <div>
+        <div class="title-row">
+          <h1>NOVA</h1>
+          <span id="versionPill" class="ver-pill">v2.30.0</span>
+        </div>
+        <div id="versionSub" class="sub">İndirme Yöneticisi</div>
       </div>
     </div>
     <div class="header-actions">
-      <span id="connBadge" class="dot-pill" title="Bağlantıyı yenile"><span class="dot"></span><span id="connText">Kontrol</span></span>
-      <button id="openNovaBtn" class="icon-btn" title="NOVA masaüstü uygulamasını aç">↗</button>
+      <span id="connBadge" class="status-pill" title="Bağlantıyı yeniden kontrol et">
+        <span class="status-dot"></span>
+        <span id="connText">Kontrol</span>
+      </span>
+      <button id="openNovaBtn" class="icon-btn" title="NOVA masaüstü uygulamasını aç" aria-label="NOVA uygulamasını aç">
+        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M7 17L17 7M9 7h8v8"/>
+        </svg>
+      </button>
     </div>
   </div>
 
-  <div id="versionWarn" class="warn-banner"></div>
+  <div id="versionWarn" class="warn-strip">
+    <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" style="flex:0 0 auto;">
+      <circle cx="12" cy="12" r="10"/><path d="M12 8v4M12 16h.01"/>
+    </svg>
+    <span id="versionWarnText"></span>
+  </div>
+
+  <div class="bento">
+    <div class="tile">
+      <span class="tile-label">Aktif İndirme</span>
+      <div class="tile-value-row">
+        <span id="activeCountVal" class="tile-val">0</span>
+        <span style="font-size:9.5px;color:var(--cyan);font-weight:600;">Canlı</span>
+      </div>
+    </div>
+    <div class="tile">
+      <span class="tile-label">Bu Site</span>
+      <div class="tile-value-row">
+        <span id="currentHostVal" class="tile-val" style="font-size:11.2px;font-weight:600;">—</span>
+        <button id="toggleSiteBtn" class="site-chip" disabled>İzinli</button>
+      </div>
+    </div>
+  </div>
 
   <label class="switch-card" for="autoInterceptToggle">
-    <div class="switch-label">
-      <strong>Otomatik Yakalama</strong>
-      <span id="statusText">Hazır</span>
+    <div class="switch-left">
+      <div class="switch-icon">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M13 2L3 14h7l-1 8 10-12h-7l1-8z"/>
+        </svg>
+      </div>
+      <div class="switch-text">
+        <strong>Otomatik Yakalama</strong>
+        <span id="statusText">Hazır — indirmeler NOVA'ya aktarılır</span>
+      </div>
     </div>
     <span class="toggle">
       <input id="autoInterceptToggle" type="checkbox" />
@@ -309,22 +551,36 @@
   </label>
 
   <div class="quick-row">
-    <button id="scanBtn" class="btn-primary">Sayfayı Tara</button>
-    <button id="toggleResultsBtn" class="btn-ghost" title="Bulunan linkler ve log">Liste (<span id="totalMini">0</span>)</button>
-    <button id="toggleSettingsBtn" class="btn-ghost" title="Yakalama ayarları">⚙</button>
+    <button id="scanBtn" class="btn-primary">
+      <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+        <circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/>
+      </svg>
+      <span>Sayfayı Tara</span>
+    </button>
+    <button id="toggleResultsBtn" class="btn-secondary" title="Bulunan linkler ve çıktı">
+      <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+        <path d="M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01"/>
+      </svg>
+      <span id="totalMini">0</span>
+    </button>
+    <button id="toggleSettingsBtn" class="btn-gear" title="Yakalama ayarları" aria-label="Ayarlar">
+      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+        <circle cx="12" cy="12" r="3"/>
+        <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/>
+      </svg>
+    </button>
   </div>
 
   <div id="settingsDrawer" class="drawer">
     <div class="field-row">
-      <span>Min. boyut (MB, 0 = Tümü)</span>
-      <input id="minSizeInput" type="number" min="0" max="5000" value="0" style="width:58px;text-align:center;" />
+      <span>Min. dosya boyutu (MB, 0 = Tümü)</span>
+      <input id="minSizeInput" type="number" min="0" max="5000" value="0" style="width:62px;text-align:center;" />
     </div>
     <div class="field-row">
-      <input id="excludedHostsInput" type="text" placeholder="Hariç siteler (localhost, drive...)" style="flex:1;" />
-      <button id="toggleSiteBtn" class="btn-mini btn-site" disabled>Site</button>
+      <input id="excludedHostsInput" type="text" placeholder="Hariç siteler (localhost, drive.google.com)" style="flex:1;" />
     </div>
     <div class="field-row">
-      <input id="filterInput" type="text" placeholder="Özel filtre (.rar, gofile.io)" style="flex:1;" />
+      <input id="filterInput" type="text" placeholder="Tarama filtresi (.rar, gofile.io)" style="flex:1;" />
     </div>
   </div>
 
@@ -337,11 +593,11 @@
     <div id="tabLinksPanel" class="tab-panel active">
       <div class="range-bar">
         <input id="rangeStart" type="number" min="1" value="1" />
-        <span>-</span>
+        <span>–</span>
         <input id="rangeEnd" type="number" min="1" value="1" />
         <button id="applyRangeBtn" class="btn-mini" disabled>Seç</button>
         <button id="selectAllBtn" class="btn-mini" disabled>Tümü</button>
-        <button id="clearSelBtn" class="btn-mini" disabled>Sil</button>
+        <button id="clearSelBtn" class="btn-mini" disabled>Temizle</button>
       </div>
       <div id="linkList" class="link-list"></div>
       <div class="actions">
@@ -352,14 +608,19 @@
     </div>
 
     <div id="tabOutputPanel" class="tab-panel">
-      <textarea id="urlBox" placeholder="Çözümlenen linkler..." readonly></textarea>
+      <textarea id="urlBox" placeholder="Çözümlenen linkler burada görünür..." readonly></textarea>
       <div class="actions">
         <button id="copyBtn" class="btn-copy" disabled>Kopyala</button>
-        <button id="txtBtn" class="btn-mini" style="flex:0.8;padding:7px 8px;" disabled>.txt</button>
-        <button id="clearUrlsBtn" class="btn-mini" style="flex:0.8;padding:7px 8px;" disabled>Temizle</button>
+        <button id="txtBtn" class="btn-mini" style="flex:0.75;padding:7px;" disabled>.txt</button>
+        <button id="clearUrlsBtn" class="btn-mini" style="flex:0.75;padding:7px;" disabled>Temizle</button>
       </div>
       <div id="log"></div>
     </div>
+  </div>
+
+  <div class="footer">
+    <span>Yerel NOVA Agent</span>
+    <span>Gizlilik öncelikli</span>
   </div>
 
   <script src="popup.js"></script>
