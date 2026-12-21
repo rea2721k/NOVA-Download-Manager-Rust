@@ -4392,6 +4392,8 @@ fn force_center_on_primary_monitor(_title: &str, _ctx: &egui::Context) -> bool {
         ) -> i32;
         fn GetWindowThreadProcessId(hwnd: *mut std::ffi::c_void, lpdw_process_id: *mut u32) -> u32;
         fn IsWindowVisible(hwnd: *mut std::ffi::c_void) -> i32;
+        fn IsZoomed(hwnd: *mut std::ffi::c_void) -> i32;
+        fn ShowWindow(hwnd: *mut std::ffi::c_void, n_cmd_show: i32) -> i32;
         fn GetWindowRect(hwnd: *mut std::ffi::c_void, lp_rect: *mut Rect) -> i32;
         fn MonitorFromPoint(pt: Point, dw_flags: u32) -> *mut std::ffi::c_void;
         fn GetMonitorInfoW(hmonitor: *mut std::ffi::c_void, lpmi: *mut MonitorInfo) -> i32;
@@ -4448,25 +4450,38 @@ fn force_center_on_primary_monitor(_title: &str, _ctx: &egui::Context) -> bool {
         if ectx.found_hwnd.is_null() {
             return false;
         }
+        const SW_RESTORE: i32 = 9;
+        const SWP_FRAMECHANGED: u32 = 0x0020;
+        if IsZoomed(ectx.found_hwnd) != 0 {
+            ShowWindow(ectx.found_hwnd, SW_RESTORE);
+        }
         let mut wr = Rect::default();
         if GetWindowRect(ectx.found_hwnd, &mut wr) == 0 {
             return false;
         }
         let cur_w = (wr.right - wr.left).max(200);
         let cur_h = (wr.bottom - wr.top).max(150);
-        let win_w = cur_w.min(area_w - 24);
-        let win_h = cur_h.min(area_h - 24);
+        let win_w = cur_w.min(area_w - 32);
+        let win_h = cur_h.min(area_h - 32);
         let x = area.left + (area_w - win_w) / 2;
         let y = area.top + (area_h - win_h) / 2;
-        SetWindowPos(
+        let ok = SetWindowPos(
             ectx.found_hwnd,
             std::ptr::null_mut(),
             x,
             y,
             win_w,
             win_h,
-            SWP_NOZORDER | SWP_SHOWWINDOW,
-        ) != 0
+            SWP_NOZORDER | SWP_SHOWWINDOW | SWP_FRAMECHANGED,
+        ) != 0;
+        let mut check = Rect::default();
+        if GetWindowRect(ectx.found_hwnd, &mut check) != 0 {
+            let cx = (check.left + check.right) / 2;
+            let cy = (check.top + check.bottom) / 2;
+            ok && cx >= area.left && cx <= area.right && cy >= area.top && cy <= area.bottom
+        } else {
+            ok
+        }
     }
 }
 
@@ -4586,6 +4601,7 @@ fn main() -> eframe::Result<()> {
         .with_title("NOVA Download Manager")
         .with_inner_size([1280.0, 780.0])
         .with_min_inner_size([980.0, 620.0])
+        .with_maximized(false)
         .with_icon(build_window_icon());
     viewport = viewport.with_position([40.0, 40.0]);
 
