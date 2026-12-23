@@ -210,7 +210,18 @@ impl DownloadManager {
         referrer: Option<String>,
         cookies: Option<String>,
     ) -> Result<DownloadItem, String> {
-        let trimmed_url = url.trim().to_string();
+        let mut trimmed_url = url.trim().trim_matches('"').trim_matches('\'').to_string();
+        if trimmed_url.is_empty() {
+            return Err("URL boş olamaz".to_string());
+        }
+        let lower_u = trimmed_url.to_ascii_lowercase();
+        if !lower_u.starts_with("http://") && !lower_u.starts_with("https://") {
+            if trimmed_url.contains('.') && !trimmed_url.contains(' ') {
+                trimmed_url = format!("https://{trimmed_url}");
+            } else {
+                return Err("Geçersiz URL (http:// veya https:// ile başlamalı)".to_string());
+            }
+        }
         {
             let guard = self.items.read().await;
             if let Some(existing) = guard.iter().find(|i| {
@@ -226,7 +237,7 @@ impl DownloadManager {
         let _ = std::fs::create_dir_all(&dest);
 
         let conns = connections.unwrap_or(settings.default_connections).clamp(1, 32);
-        let mut item = DownloadItem::new(url, file_name, dest, conns, referrer, cookies);
+        let mut item = DownloadItem::new(trimmed_url, file_name, dest, conns, referrer, cookies);
         if !auto_start {
             item.status = DownloadStatus::Paused;
         }
@@ -304,6 +315,12 @@ impl DownloadManager {
                 item.status = DownloadStatus::Paused;
                 item.speed_bps = 0.0;
                 item.eta_seconds = None;
+                for seg in item.segments.iter_mut() {
+                    if seg.state == SegmentState::Active {
+                        seg.state = SegmentState::Pending;
+                    }
+                    seg.speed_bps = 0.0;
+                }
                 let _ = self.store.upsert_download(item);
             }
         }
@@ -332,15 +349,35 @@ impl DownloadManager {
         if let Some(tok) = self.tokens.lock().await.remove(id) {
             tok.cancel();
         }
-        let mut guard = self.items.write().await;
-        if let Some(item) = guard.iter_mut().find(|i| i.id == id) {
-            item.status = DownloadStatus::Cancelled;
-            item.speed_bps = 0.0;
-            item.eta_seconds = None;
-            cleanup_part_files(&item.part_path());
-            let _ = self.store.upsert_download(item);
+        let part_to_clean = {
+            let mut guard = self.items.write().await;
+            if let Some(item) = guard.iter_mut().find(|i| i.id == id) {
+                item.status = DownloadStatus::Cancelled;
+                item.speed_bps = 0.0;
+                item.eta_seconds = None;
+                for seg in item.segments.iter_mut() {
+                    if seg.state == SegmentState::Active {
+                        seg.state = SegmentState::Pending;
+                    }
+                    seg.speed_bps = 0.0;
+                }
+                let _ = self.store.upsert_download(item);
+                Some(item.part_path())
+            } else {
+                None
+            }
+        };
+        if let Some(part) = part_to_clean {
+            tokio::task::spawn_blocking(move || {
+                for _ in 0..3 {
+                    cleanup_part_files(&part);
+                    if !part.exists() {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(120));
+                }
+            });
         }
-        drop(guard);
         self.schedule_queue().await;
     }
 
@@ -348,16 +385,27 @@ impl DownloadManager {
         if let Some(tok) = self.tokens.lock().await.remove(id) {
             tok.cancel();
         }
-        let mut guard = self.items.write().await;
-        if let Some(pos) = guard.iter().position(|i| i.id == id) {
-            let item = guard.remove(pos);
-            cleanup_part_files(&item.part_path());
-            if delete_file {
-                let _ = std::fs::remove_file(item.full_path());
-            }
-            let _ = self.store.delete_download(&item.id);
+        let removed = {
+            let mut guard = self.items.write().await;
+            guard.iter().position(|i| i.id == id).map(|pos| guard.remove(pos))
+        };
+        let _ = self.store.delete_download(id);
+        if let Some(item) = removed {
+            let part = item.part_path();
+            let full = item.full_path();
+            tokio::task::spawn_blocking(move || {
+                for _ in 0..4 {
+                    cleanup_part_files(&part);
+                    if delete_file && full.exists() {
+                        let _ = std::fs::remove_file(&full);
+                    }
+                    if !part.exists() && (!delete_file || !full.exists()) {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(120));
+                }
+            });
         }
-        drop(guard);
         self.schedule_queue().await;
     }
 

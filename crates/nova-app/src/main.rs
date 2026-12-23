@@ -1265,11 +1265,12 @@ impl NovaApp {
                                 self.confirm_delete_all = false;
                             }
                             if widgets::danger_button(ui, tr(self.settings.language, "Evet, Tümünü Sil", "Yes, Delete All")).clicked() {
+                                self.items.clear();
+                                self.selected_id = None;
+                                self.confirm_delete_all = false;
                                 let _ = self.cmd_tx.send(WorkerCmd::Send(IpcRequest::RemoveAll {
                                     delete_file: false,
                                 }));
-                                self.selected_id = None;
-                                self.confirm_delete_all = false;
                             }
                         } else {
                             if ui
@@ -1836,8 +1837,13 @@ impl NovaApp {
                         .clicked()
                     {
                         let shift_held = ui.input(|i| i.modifiers.shift);
+                        let rem_id = item.id.clone();
+                        self.items.retain(|it| it.id != rem_id);
+                        if self.selected_id.as_deref() == Some(rem_id.as_str()) {
+                            self.selected_id = None;
+                        }
                         let _ = self.cmd_tx.send(WorkerCmd::Send(IpcRequest::Remove {
-                            id: item.id.clone(),
+                            id: rem_id,
                             delete_file: shift_held,
                         }));
                     }
@@ -2047,7 +2053,8 @@ impl NovaApp {
                                         .desired_width(395.0),
                                 );
                                 let trimmed_u = self.add_url.trim();
-                                let url_valid = trimmed_u.starts_with("http://") || trimmed_u.starts_with("https://");
+                                let trimmed_l = trimmed_u.to_ascii_lowercase();
+                            let url_valid = !trimmed_u.is_empty() && (trimmed_l.starts_with("http://") || trimmed_l.starts_with("https://") || (trimmed_u.contains('.') && !trimmed_u.contains(' ')));
                                 if !trimmed_u.is_empty() && !url_valid {
                                     ui.add_space(3.0);
                                     ui.label(
@@ -2260,7 +2267,13 @@ impl NovaApp {
                         ui.add_space(12.0);
                         ui.horizontal(|ui| {
                             let enqueue_with_start = |app: &mut Self, auto_start: bool| {
-                                let url = app.add_url.trim().to_string();
+                                let mut url = app.add_url.trim().trim_matches('"').to_string();
+                                let low_u = url.to_ascii_lowercase();
+                                if !url.is_empty() && !low_u.starts_with("http://") && !low_u.starts_with("https://") {
+                                    if url.contains('.') && !url.contains(' ') {
+                                        url = format!("https://{url}");
+                                    }
+                                }
                                 if !url.is_empty() {
                                     let _ = app.cmd_tx.send(WorkerCmd::Send(IpcRequest::Enqueue {
                                         url,
@@ -2287,6 +2300,8 @@ impl NovaApp {
                                     app.add_name.clear();
                                     app.add_referrer.clear();
                                     app.add_cookies.clear();
+                                    app.filter = NavFilter::All;
+                                    app.search.clear();
                                     app.add_folder_dropdown = 0;
                                     app.add_settings_open = false;
                                     app.modal = ActiveModal::None;
@@ -3590,6 +3605,23 @@ fn worker_loop(cmd_rx: Receiver<WorkerCmd>, evt_tx: Sender<WorkerEvent>, ctx: eg
                 match nova_ipc::ensure_agent_and_send(&req) {
                     Ok(IpcResponse::Settings { settings }) => {
                         let _ = evt_tx.send(WorkerEvent::Settings(settings));
+                    }
+                    Ok(IpcResponse::Enqueued { item }) => {
+                        let _ = evt_tx.send(WorkerEvent::StatusToast(
+                            format!("Eklendi: {}", item.file_name),
+                            false,
+                        ));
+                        if let Ok(IpcResponse::Downloads {
+                            items,
+                            total_speed_bps,
+                        }) = nova_ipc::send_request_blocking(&IpcRequest::ListDownloads)
+                        {
+                            let _ = evt_tx.send(WorkerEvent::Downloads {
+                                items,
+                                total_speed: total_speed_bps,
+                                connected: true,
+                            });
+                        }
                     }
                     Ok(IpcResponse::BatchEnqueued { count }) => {
                         let _ = evt_tx.send(WorkerEvent::StatusToast(
