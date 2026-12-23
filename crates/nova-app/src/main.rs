@@ -2863,8 +2863,7 @@ impl NovaApp {
                     .resizable(false)
                     .constrain_to(screen.shrink(10.0))
                     .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
-                    .default_width(modal_w)
-                    .max_width(modal_w)
+                    .fixed_size(Vec2::new(modal_w, body_h + 76.0))
                     .show(ctx, |ui| {
                         ui.horizontal_top(|ui| {
                             // Left vertical tab rail
@@ -2885,6 +2884,7 @@ impl NovaApp {
                                 .max_height(body_h)
                                 .min_scrolled_height(body_h.min(260.0))
                                 .show(ui, |ui| {
+                                    ui.vertical(|ui| {
                                     ui.set_min_width(content_w);
                                     ui.set_max_width(content_w);
 
@@ -3164,6 +3164,7 @@ impl NovaApp {
                                         });
                                     }
                                     }
+                                    });
                                 });
                         });
 
