@@ -2852,19 +2852,24 @@ impl NovaApp {
             ActiveModal::Settings => {
                 let mut open = true;
                 let mut close_after = false;
+                let screen = ctx.screen_rect();
+                let modal_w = (screen.width() - 48.0).clamp(520.0, 720.0);
+                let body_h = (screen.height() - 172.0).clamp(220.0, 520.0);
+                let content_w = (modal_w - 208.0).max(320.0);
 
                 egui::Window::new(tr(self.settings.language, "NOVA Ayarlar Merkezi", "NOVA Settings"))
                     .open(&mut open)
                     .collapsible(false)
                     .resizable(false)
+                    .constrain_to(screen.shrink(10.0))
                     .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
-                    .default_width(680.0)
-                    .max_width(680.0)
+                    .default_width(modal_w)
+                    .max_width(modal_w)
                     .show(ctx, |ui| {
-                        ui.horizontal(|ui| {
+                        ui.horizontal_top(|ui| {
                             // Left vertical tab rail
                             ui.vertical(|ui| {
-                                ui.set_width(165.0);
+                                ui.set_width(156.0);
                                 settings_rail_btn(ui, &mut self.settings_tab, SettingsTab::General, tr(self.settings.language, "Genel", "General"));
                                 settings_rail_btn(ui, &mut self.settings_tab, SettingsTab::ConnectionSpeed, tr(self.settings.language, "Bağlantı & Hız", "Connection & Speed"));
                                 settings_rail_btn(ui, &mut self.settings_tab, SettingsTab::NetworkProxy, tr(self.settings.language, "Ağ & Proxy", "Network & Proxy"));
@@ -2873,12 +2878,17 @@ impl NovaApp {
 
                             ui.separator();
 
-                            // Right content area
-                            ui.vertical(|ui| {
-                                ui.set_min_width(470.0);
-                                ui.set_min_height(320.0);
+                            // Right scrollable content area
+                            egui::ScrollArea::vertical()
+                                .id_salt("settings_content_scroll")
+                                .auto_shrink([false, false])
+                                .max_height(body_h)
+                                .min_scrolled_height(body_h.min(260.0))
+                                .show(ui, |ui| {
+                                    ui.set_min_width(content_w);
+                                    ui.set_max_width(content_w);
 
-                                match self.settings_tab {
+                                    match self.settings_tab {
                                     SettingsTab::General => {
                                         let lang = self.settings.language;
                                         setting_card(ui, tr(lang, "İndirme Klasörü", "Download Folder"), |ui| {
@@ -2936,11 +2946,13 @@ impl NovaApp {
                                                 tr(lang, "İndirme bittiğinde sistem bildirim sesi çalar", "Plays notification chime when a download completes"),
                                             );
                                             ui.add_space(4.0);
+                                            widgets::toggle_switch(
+                                                ui,
+                                                &mut self.settings.schedule_enabled,
+                                                tr(lang, "Zamanlayıcı", "Scheduler"),
+                                                tr(lang, "Belirtilen saat aralığında indirmeleri otomatik başlatır ve duraklatır", "Automatically starts and pauses downloads on a daily schedule"),
+                                            );
                                             ui.horizontal_wrapped(|ui| {
-                                                ui.checkbox(
-                                                    &mut self.settings.schedule_enabled,
-                                                    tr(lang, "Zamanlayıcı:", "Scheduler:"),
-                                                );
                                                 ui.label(RichText::new(tr(lang, "Başlat", "Start")).size(11.0).color(theme::TEXT_SECONDARY));
                                                 ui.add(
                                                     egui::TextEdit::singleline(&mut self.settings.schedule_start_hhmm)
@@ -3151,11 +3163,11 @@ impl NovaApp {
                                             }
                                         });
                                     }
-                                }
-                            });
+                                    }
+                                });
                         });
 
-                        ui.add_space(12.0);
+                        ui.add_space(10.0);
                         ui.separator();
                         ui.add_space(6.0);
                         ui.horizontal(|ui| {
@@ -4669,7 +4681,7 @@ fn play_completion_sound() {
 }
 
 fn current_app_tag() -> &'static str {
-    option_env!("NOVA_APP_TAG").unwrap_or(concat!("v", env!("CARGO_PKG_VERSION")))
+    concat!("v", env!("CARGO_PKG_VERSION"))
 }
 
 fn parse_semver_tuple(tag: &str) -> (u64, u64, u64) {

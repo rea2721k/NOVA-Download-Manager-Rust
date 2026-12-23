@@ -142,7 +142,8 @@ api.contextMenus.onClicked.addListener(async (info, tab) => {
       });
       const found = (results && results[0] && results[0].result) || [];
       if (found.length === 1) {
-        await sendNative({ action: 'enqueue', url: found[0], referrer: tab.url || null, batchMode: false });
+        const cookieHeader = await getCookiesHeader(found[0]);
+        await sendNative({ action: 'enqueue', url: found[0], referrer: tab.url || null, cookies: cookieHeader, batchMode: false });
       } else if (found.length > 1) {
         await runFastQueue(found, true);
       }
@@ -150,10 +151,12 @@ api.contextMenus.onClicked.addListener(async (info, tab) => {
     return;
   }
   if (info.menuItemId === 'nova-send-link' && info.linkUrl) {
+    const cookieHeader = await getCookiesHeader(info.linkUrl);
     const res = await sendNative({
       action: 'enqueue',
       url: info.linkUrl,
       referrer: tab?.url || null,
+      cookies: cookieHeader,
       batchMode: false
     });
     await appendLog(

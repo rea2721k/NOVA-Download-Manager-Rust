@@ -1436,9 +1436,29 @@ async fn probe_url(
                     hreq = hreq.header(COOKIE, v);
                 }
             }
-            tokio::select! {
+            let head_res = tokio::select! {
                 _ = token.cancelled() => return Err("İptal edildi".to_string()),
-                r = hreq.send() => r.map_err(|e| format!("Bağlantı hatası: {e}"))?,
+                r = hreq.send() => r,
+            };
+            match head_res {
+                Ok(r) if r.status().is_success() || r.status().as_u16() == 206 => r,
+                _ => {
+                    let mut plain_req = client.get(&item.url);
+                    if let Some(r) = &item.referrer {
+                        if let Ok(v) = HeaderValue::from_str(r) {
+                            plain_req = plain_req.header(REFERER, v);
+                        }
+                    }
+                    if let Some(c) = &item.cookies {
+                        if let Ok(v) = HeaderValue::from_str(c) {
+                            plain_req = plain_req.header(COOKIE, v);
+                        }
+                    }
+                    tokio::select! {
+                        _ = token.cancelled() => return Err("İptal edildi".to_string()),
+                        r = plain_req.send() => r.map_err(|e| format!("Bağlantı hatası: {e}"))?,
+                    }
+                }
             }
         }
     };
