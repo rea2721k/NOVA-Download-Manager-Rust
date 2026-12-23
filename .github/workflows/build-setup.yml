@@ -13,6 +13,18 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+      - name: Read Version from Cargo.toml
+        id: meta
+        shell: pwsh
+        run: |
+          $content = Get-Content Cargo.toml -Raw
+          if ($content -match '(?m)^version\s*=\s*"([^"]+)"') {
+            $ver = $matches[1]
+          } else {
+            throw "Version not found in Cargo.toml"
+          }
+          "tag=v$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          Write-Host "Resolved release tag: v$ver"
       - name: Fast Check & Unit Tests
         shell: cmd
         run: |
@@ -21,11 +33,11 @@ jobs:
       - name: Build NOVA Download Manager & Setup
         shell: cmd
         env:
-          NOVA_APP_TAG: v2.2.${{ github.run_number }}
+          NOVA_APP_TAG: ${{ steps.meta.outputs.tag }}
         run: call installer\Build-Release.cmd
       - name: Publish to GitHub Releases
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v2.2.${{ github.run_number }}
-          name: NOVA Download Manager v2.2.${{ github.run_number }}
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: NOVA Download Manager ${{ steps.meta.outputs.tag }}
           files: release/NOVA-Download-Manager-Setup.exe
