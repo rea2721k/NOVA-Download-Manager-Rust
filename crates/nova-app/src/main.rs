@@ -2670,14 +2670,46 @@ impl NovaApp {
                 let firefox_ready = firefox_path.join("manifest.json").exists();
                 let mut close_after = ctx.input(|i| i.key_pressed(egui::Key::Escape));
 
+                let screen = ctx.screen_rect();
+                let ext_w = (screen.width() - 48.0).clamp(460.0, 650.0);
+                let ext_h = (screen.height() - 48.0).clamp(320.0, 560.0);
+                let ext_scroll_h = (ext_h - 118.0).max(160.0);
+
                 egui::Window::new(tr(lang, "Tarayıcı Eklentileri Kurulumu", "Browser Extensions Setup"))
-                    .open(&mut open)
+                    .id(egui::Id::new("nova_browser_ext_modal"))
+                    .title_bar(false)
                     .collapsible(false)
                     .resizable(false)
+                    .constrain_to(screen.shrink(12.0))
                     .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
-                    .default_width(640.0)
-                    .max_width(640.0)
+                    .fixed_size(Vec2::new(ext_w, ext_h))
                     .show(ctx, |ui| {
+                        // Pinned header
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(tr(lang, "Tarayıcı Eklentileri Kurulumu", "Browser Extensions Setup"))
+                                    .size(15.0)
+                                    .strong()
+                                    .color(theme::TEXT_PRIMARY),
+                            );
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ui.button(RichText::new(tr(lang, "X Kapat", "X Close")).size(12.0)).clicked() {
+                                    close_after = true;
+                                }
+                            });
+                        });
+                        ui.add_space(4.0);
+                        ui.separator();
+                        ui.add_space(6.0);
+
+                        egui::ScrollArea::vertical()
+                            .id_salt("browser_ext_scroll")
+                            .auto_shrink([false, false])
+                            .max_height(ext_scroll_h)
+                            .show(ui, |ui| {
+                                ui.vertical(|ui| {
+                                    ui.set_min_width((ext_w - 28.0).max(320.0));
+                                    ui.set_max_width((ext_w - 28.0).max(320.0));
                         // Top readiness status strip
                         egui::Frame::new()
                             .fill(theme::BG_CARD_ELEVATED)
@@ -2838,9 +2870,14 @@ impl NovaApp {
                             });
                         });
 
+                                });
+                            });
+
+                        ui.add_space(6.0);
+                        ui.separator();
                         ui.add_space(6.0);
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.button(tr(lang, "Kapat", "Close")).clicked() {
+                            if widgets::primary_button(ui, tr(lang, "Kapat", "Close")).clicked() {
                                 close_after = true;
                             }
                         });
@@ -2851,20 +2888,40 @@ impl NovaApp {
             }
             ActiveModal::Settings => {
                 let mut open = true;
-                let mut close_after = false;
+                let mut close_after = ctx.input(|i| i.key_pressed(egui::Key::Escape));
                 let screen = ctx.screen_rect();
                 let modal_w = (screen.width() - 48.0).clamp(520.0, 720.0);
-                let body_h = (screen.height() - 172.0).clamp(220.0, 520.0);
-                let content_w = (modal_w - 208.0).max(320.0);
+                let modal_h = (screen.height() - 48.0).clamp(320.0, 560.0);
+                let body_h = (modal_h - 118.0).max(160.0);
+                let content_w = (modal_w - 208.0).max(300.0);
 
                 egui::Window::new(tr(self.settings.language, "NOVA Ayarlar Merkezi", "NOVA Settings"))
-                    .open(&mut open)
+                    .id(egui::Id::new("nova_settings_modal"))
+                    .title_bar(false)
                     .collapsible(false)
                     .resizable(false)
-                    .constrain_to(screen.shrink(10.0))
+                    .constrain_to(screen.shrink(12.0))
                     .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
-                    .fixed_size(Vec2::new(modal_w, body_h + 76.0))
+                    .fixed_size(Vec2::new(modal_w, modal_h))
                     .show(ctx, |ui| {
+                        // Pinned header
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(tr(self.settings.language, "NOVA Ayarlar Merkezi", "NOVA Settings"))
+                                    .size(15.0)
+                                    .strong()
+                                    .color(theme::TEXT_PRIMARY),
+                            );
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ui.button(RichText::new(tr(self.settings.language, "X Kapat", "X Close")).size(12.0)).clicked() {
+                                    close_after = true;
+                                }
+                            });
+                        });
+                        ui.add_space(4.0);
+                        ui.separator();
+                        ui.add_space(6.0);
+
                         ui.horizontal_top(|ui| {
                             // Left vertical tab rail
                             ui.vertical(|ui| {
