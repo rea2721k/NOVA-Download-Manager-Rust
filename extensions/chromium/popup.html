@@ -229,11 +229,11 @@
       display: flex;
       justify-content: space-between;
       align-items: center;
-      padding: 10px 11px;
+      padding: 9px 11px;
       background: var(--surface);
       border: 1px solid var(--border);
       border-radius: 12px;
-      margin-bottom: 10px;
+      margin-bottom: 7px;
       cursor: pointer;
       user-select: none;
       box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.05);
@@ -490,7 +490,7 @@
       <div>
         <div class="title-row">
           <h1>NOVA</h1>
-          <span id="versionPill" class="ver-pill">v2.30.0</span>
+          <span id="versionPill" class="ver-pill">v2.37.0</span>
         </div>
         <div id="versionSub" class="sub">İndirme Yöneticisi</div>
       </div>
@@ -546,6 +546,25 @@
     </div>
     <span class="toggle">
       <input id="autoInterceptToggle" type="checkbox" />
+      <span class="slider"></span>
+    </span>
+  </label>
+
+  <label class="switch-card" for="videoBtnToggle" style="margin-bottom:10px;">
+    <div class="switch-left">
+      <div class="switch-icon" style="color:#a5b4fc;background:rgba(99,102,241,0.12);border-color:rgba(99,102,241,0.26);">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
+          <rect x="2" y="5" width="14" height="14" rx="2.5"/>
+          <path d="M16 10l5-3v10l-5-3z"/>
+        </svg>
+      </div>
+      <div class="switch-text">
+        <strong>Video Butonu (X / Twitter)</strong>
+        <span id="videoBtnText">Aktif — videolarda indirme tuşu görünür</span>
+      </div>
+    </div>
+    <span class="toggle">
+      <input id="videoBtnToggle" type="checkbox" checked />
       <span class="slider"></span>
     </span>
   </label>

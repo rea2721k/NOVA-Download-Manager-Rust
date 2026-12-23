@@ -1,10 +1,12 @@
-// NOVA Download Manager - Floating Media Grabber
+// NOVA Download Manager - Floating Media & X/Twitter Video Grabber
 (() => {
   if (window.__novaMediaInjected) return;
   window.__novaMediaInjected = true;
 
   const api = typeof browser !== 'undefined' ? browser : chrome;
   const dismissed = new WeakSet();
+  const isTwitterHost = /(^|\.)(twitter\.com|x\.com)$/i.test(location.hostname);
+  let videoBtnEnabled = true;
 
   function pickVideoUrl(video) {
     const candidates = [];
@@ -16,7 +18,122 @@
     return candidates.find((u) => /^https?:\/\//i.test(u)) || null;
   }
 
+  function extractTweetUrl(article) {
+    if (article) {
+      const timeEl = article.querySelector('a[href*="/status/"] time');
+      if (timeEl && timeEl.parentElement && timeEl.parentElement.href) {
+        return timeEl.parentElement.href.split('?')[0];
+      }
+      const statusLink = article.querySelector('a[href*="/status/"]');
+      if (statusLink && statusLink.href) {
+        return statusLink.href.split('?')[0];
+      }
+    }
+    if (/\/status\/\d+/i.test(location.pathname)) {
+      return location.href.split('?')[0];
+    }
+    return location.href;
+  }
+
+  function removeAllVideoButtons() {
+    document.querySelectorAll('[data-nova-overlay="video"]').forEach((el) => el.remove());
+    document.querySelectorAll('[data-nova-overlay="x-video"]').forEach((el) => el.remove());
+    document.querySelectorAll('video[data-nova-btn]').forEach((v) => {
+      delete v.dataset.novaBtn;
+    });
+    document.querySelectorAll('[data-nova-x-btn]').forEach((el) => {
+      delete el.dataset.novaXBtn;
+    });
+  }
+
+  function attachTwitterButton(article) {
+    if (!videoBtnEnabled || !article || dismissed.has(article)) return;
+    if (article.dataset.novaXBtn === '1') return;
+
+    const video = article.querySelector('video');
+    if (!video) return;
+
+    const container =
+      article.querySelector('[data-testid="videoPlayer"]') ||
+      article.querySelector('[data-testid="videoComponent"]') ||
+      video.parentElement;
+    if (!container) return;
+
+    article.dataset.novaXBtn = '1';
+    if (getComputedStyle(container).position === 'static') {
+      container.style.position = 'relative';
+    }
+
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.dataset.novaOverlay = 'x-video';
+    btn.style.cssText = [
+      'position:absolute',
+      'top:10px',
+      'right:10px',
+      'z-index:2147483000',
+      'display:inline-flex',
+      'align-items:center',
+      'gap:5px',
+      'padding:5px 10px',
+      'border-radius:999px',
+      'background:rgba(10,15,28,0.88)',
+      'border:1px solid rgba(56,189,248,0.65)',
+      'box-shadow:0 4px 14px rgba(0,0,0,0.45)',
+      'color:#e0f2fe',
+      'font-family:Segoe UI,system-ui,sans-serif',
+      'font-size:11.5px',
+      'font-weight:700',
+      'line-height:1',
+      'cursor:pointer',
+      'user-select:none',
+      'backdrop-filter:blur(6px)',
+      'transition:all 0.15s ease'
+    ].join(';');
+    btn.textContent = '↓ NOVA';
+    btn.title = 'Bu X / Twitter videosunu NOVA ile indir';
+
+    btn.addEventListener('mouseenter', () => {
+      btn.style.background = 'rgba(14,165,233,0.95)';
+      btn.style.color = '#ffffff';
+      btn.style.borderColor = '#bae6fd';
+    });
+    btn.addEventListener('mouseleave', () => {
+      btn.style.background = 'rgba(10,15,28,0.88)';
+      btn.style.color = '#e0f2fe';
+      btn.style.borderColor = 'rgba(56,189,248,0.65)';
+    });
+
+    btn.addEventListener('click', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      const directUrl = pickVideoUrl(video);
+      const targetUrl = directUrl || extractTweetUrl(article);
+      btn.textContent = '⏳ Gönderiliyor...';
+      api.runtime.sendMessage({
+        type: 'novaOpenConfirm',
+        url: targetUrl,
+        referrer: location.href
+      });
+      setTimeout(() => {
+        if (document.contains(btn)) btn.textContent = '✓ NOVA';
+      }, 450);
+      setTimeout(() => {
+        if (document.contains(btn)) btn.textContent = '↓ NOVA';
+      }, 2200);
+    });
+
+    container.appendChild(btn);
+  }
+
+  function scanTwitterVideos() {
+    if (!isTwitterHost || !videoBtnEnabled) return;
+    document.querySelectorAll('article[data-testid="tweet"]').forEach(attachTwitterButton);
+  }
+
   function attachButton(video) {
+    if (!videoBtnEnabled) return;
+    if (isTwitterHost && video.closest('article[data-testid="tweet"]')) return;
     if (dismissed.has(video) || video.dataset.novaBtn === '1') return;
     const url = pickVideoUrl(video);
     if (!url) return;
@@ -25,6 +142,7 @@
 
     video.dataset.novaBtn = '1';
     const host = document.createElement('div');
+    host.dataset.novaOverlay = 'video';
     host.style.cssText = [
       'position:fixed',
       'z-index:2147483647',
@@ -72,7 +190,7 @@
     document.body.appendChild(host);
 
     const reposition = () => {
-      if (!document.contains(video)) {
+      if (!videoBtnEnabled || !document.contains(video)) {
         host.remove();
         return;
       }
@@ -89,7 +207,7 @@
     window.addEventListener('scroll', reposition, { passive: true });
     window.addEventListener('resize', reposition, { passive: true });
     const repoTimer = setInterval(() => {
-      if (!document.contains(video) || !document.contains(host)) {
+      if (!videoBtnEnabled || !document.contains(video) || !document.contains(host)) {
         clearInterval(repoTimer);
         window.removeEventListener('scroll', reposition);
         window.removeEventListener('resize', reposition);
@@ -100,9 +218,10 @@
   }
 
   function scanVideos() {
+    if (!videoBtnEnabled) return;
     document.querySelectorAll('video').forEach(attachButton);
+    if (isTwitterHost) scanTwitterVideos();
   }
-
 
   function scanProtectorLinks() {
     const h = location.hostname.toLowerCase();
@@ -185,11 +304,32 @@
     document.body.appendChild(bar);
   }
 
-  scanVideos();
-  scanProtectorLinks();
-  const obs = new MutationObserver(() => {
+  function startObserver() {
     scanVideos();
     scanProtectorLinks();
-  });
-  obs.observe(document.documentElement, { childList: true, subtree: true });
+    const obs = new MutationObserver(() => {
+      if (videoBtnEnabled) scanVideos();
+      scanProtectorLinks();
+    });
+    obs.observe(document.documentElement, { childList: true, subtree: true });
+  }
+
+  if (api && api.storage && api.storage.local) {
+    api.storage.local.get(['novaVideoButton'], (res) => {
+      videoBtnEnabled = res ? res.novaVideoButton !== false : true;
+      startObserver();
+    });
+    api.storage.onChanged.addListener((changes) => {
+      if (changes.novaVideoButton) {
+        videoBtnEnabled = changes.novaVideoButton.newValue !== false;
+        if (videoBtnEnabled) {
+          scanVideos();
+        } else {
+          removeAllVideoButtons();
+        }
+      }
+    });
+  } else {
+    startObserver();
+  }
 })();

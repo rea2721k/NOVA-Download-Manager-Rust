@@ -26,6 +26,8 @@ const activeCountVal = document.getElementById('activeCountVal');
 const currentHostVal = document.getElementById('currentHostVal');
 const openNovaBtn = document.getElementById('openNovaBtn');
 const autoInterceptToggle = document.getElementById('autoInterceptToggle');
+const videoBtnToggle = document.getElementById('videoBtnToggle');
+const videoBtnText = document.getElementById('videoBtnText');
 const minSizeInput = document.getElementById('minSizeInput');
 const excludedHostsInput = document.getElementById('excludedHostsInput');
 const toggleSiteBtn = document.getElementById('toggleSiteBtn');
@@ -40,7 +42,7 @@ const tabOutputPanel = document.getElementById('tabOutputPanel');
 const urlBox = document.getElementById('urlBox');
 const logEl = document.getElementById('log');
 
-const extVersion = (chrome.runtime.getManifest && chrome.runtime.getManifest().version) || '2.30.0';
+const extVersion = (chrome.runtime.getManifest && chrome.runtime.getManifest().version) || '2.37.0';
 let scannedLinks = [];
 let selectedIndices = new Set();
 let collectedUrls = [];
@@ -118,8 +120,10 @@ function updateConnectionUI(res) {
 
   if (connected) {
     versionSub.textContent = agentVer ? `Agent v${agentVer} hazır` : 'Masaüstü bağlantısı aktif';
-    if (agentVer && agentVer !== extVersion) {
-      versionWarnText.textContent = `Eklenti v${extVersion} • Agent v${agentVer} — güncelleme önerilir`;
+    const extMajor = String(extVersion).split('.')[0];
+    const agentMajor = agentVer ? String(agentVer).split('.')[0] : null;
+    if (agentMajor && agentMajor !== extMajor) {
+      versionWarnText.textContent = `Uyumsuz sürüm: Eklenti v${extVersion} • Agent v${agentVer}`;
       versionWarn.classList.add('show');
     } else {
       versionWarn.classList.remove('show');
@@ -242,7 +246,7 @@ chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
   updateSiteToggleUI();
 });
 
-chrome.storage.local.get(['novaState', 'novaLinks', 'novaSelected', 'novaFilter', 'novaAutoIntercept', 'novaMinSizeMb', 'novaExcludedHosts'], (res) => {
+chrome.storage.local.get(['novaState', 'novaLinks', 'novaSelected', 'novaFilter', 'novaAutoIntercept', 'novaVideoButton', 'novaMinSizeMb', 'novaExcludedHosts'], (res) => {
   if (Array.isArray(res.novaLinks)) {
     scannedLinks = res.novaLinks;
     rangeStart.max = scannedLinks.length || 1;
@@ -254,6 +258,11 @@ chrome.storage.local.get(['novaState', 'novaLinks', 'novaSelected', 'novaFilter'
     : new Set(scannedLinks.map((_, i) => i));
   if (typeof res.novaFilter === 'string') filterInput.value = res.novaFilter;
   autoInterceptToggle.checked = !!res.novaAutoIntercept;
+  const videoBtnOn = res.novaVideoButton !== false;
+  videoBtnToggle.checked = videoBtnOn;
+  videoBtnText.textContent = videoBtnOn
+    ? 'Aktif — videolarda indirme tuşu görünür'
+    : 'Kapalı — sayfa içi video tuşları gizli';
   minSizeInput.value = Number(res.novaMinSizeMb || 0);
   if (typeof res.novaExcludedHosts === 'string') excludedHostsInput.value = res.novaExcludedHosts;
   updateSiteToggleUI();
@@ -268,6 +277,13 @@ chrome.storage.local.get(['novaState', 'novaLinks', 'novaSelected', 'novaFilter'
 
 chrome.storage.onChanged.addListener((changes) => {
   if (changes.novaState) renderState(changes.novaState.newValue);
+  if (changes.novaVideoButton) {
+    const on = changes.novaVideoButton.newValue !== false;
+    videoBtnToggle.checked = on;
+    videoBtnText.textContent = on
+      ? 'Aktif — videolarda indirme tuşu görünür'
+      : 'Kapalı — sayfa içi video tuşları gizli';
+  }
 });
 
 autoInterceptToggle.addEventListener('change', () => {
@@ -275,6 +291,13 @@ autoInterceptToggle.addEventListener('change', () => {
   statusTextEl.textContent = autoInterceptToggle.checked
     ? 'İndirmeler NOVA\'ya aktarılır'
     : 'Yakalama duraklatıldı';
+});
+videoBtnToggle.addEventListener('change', () => {
+  const on = videoBtnToggle.checked;
+  chrome.storage.local.set({ novaVideoButton: on });
+  videoBtnText.textContent = on
+    ? 'Aktif — videolarda indirme tuşu görünür'
+    : 'Kapalı — sayfa içi video tuşları gizli';
 });
 minSizeInput.addEventListener('change', () => {
   const v = Math.max(0, Number(minSizeInput.value) || 0);
